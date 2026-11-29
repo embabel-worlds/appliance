@@ -77,6 +77,15 @@ Rules that hold in both lanes:
 - **Money totals return one row per currency.** A sum across currencies is never right.
 - **Say which date a date param filters** — the business date or the system clock — and its
   format.
+- **A view reads its sources through their pushdown.** Filter a fetched label in a `WHERE`
+  on its match, on a property the producer's `pushdown:` names; never `collect()` it and
+  filter the list afterwards. A view that reaches a scanning producer with nothing pushed
+  reads the source from the top until its cap, so it is right on today's rows and wrong, or
+  refused, once the source grows. The save refuses one (`UNBOUNDED_READ`), `realm_status`
+  lists a realm's as `unboundedViews`, and `GET /api/v1/admin/kg/views/unbounded?realm=<name>`
+  answering `{}` is the first check in a realm's tests. A per-entity figure reads through a
+  keyed producer with the total pushed as an aggregate; a ranking across every entity needs
+  the source to group.
 
 ### Intelligence views
 
