@@ -85,11 +85,13 @@ def probe(root, files=None):
 
 
 def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, blip=False,
-              env_text=NEO4J_ENV, original=None, volume=None, worlds_fail=False, interrupt_verified=False):
+              env_text=NEO4J_ENV, original=None, volume=None, worlds_fail=False, interrupt_verified=False,
+              lose_verified=False, server_fails=False):
     """One `embabel import` or `graph migrate --to embabel` (from Neo4j) against a scratch data volume. [original] is a
     graph.sqlite already in /data/graph; [blip], Docker gone only for the first look at the volume; [volume], a scratch
     data volume to leave behind for a second run; [worlds_fail], the import rollback's moves failing;
-    [interrupt_verified], Ctrl-C as the marker comes off a verified copy, after the volume did it. Returns (what was raised, the files left in /data/graph, what the
+    [interrupt_verified], Ctrl-C as the marker comes off a verified copy, after the volume did it; [lose_verified], Docker's
+    answer to that lost; [server_fails], a server's store not answering before the worlds are swapped. Returns (what was raised, the files left in /data/graph, what the
     probe read there, .env after, graph.sqlite's contents after)."""
     with tempfile.TemporaryDirectory() as checkout, \
             (contextlib.nullcontext(volume) if volume else tempfile.TemporaryDirectory()) as data:
@@ -116,6 +118,8 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
             done = run_in(data)(["sh", "-c", script])
             if interrupt_verified and re.search(rf"rm -f \S*{MARKER}", script):
                 raise KeyboardInterrupt
+            if lose_verified and re.search(rf"rm -f \S*{MARKER}", script):
+                return None
             return done
 
         def helper(_image, script, **_kwargs):
@@ -152,7 +156,8 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
         if verb == "import":
             own = [patch.object(bundleimport, "_helper", side_effect=helper),
                    patch.object(bundleimport.stores, "bundled_service", return_value=None),
-                   patch.object(bundleimport.storetables, "tables_under", return_value=[]),
+                   patch.object(bundleimport.storetables, "tables_under", return_value=[],
+                                side_effect=SetupError("Postgres did not answer") if server_fails else None),
                    patch.object(bundleimport.storetables, "after_rollback", return_value=""),
                    patch.object(bundleimport, "_follow", side_effect=boot), patch.object(bundleimport, "_check"),
                    patch.object(bundleimport, "_stop_neo4j"), patch.object(bundleimport, "_compose", side_effect=compose)]
@@ -247,6 +252,13 @@ raised, left, seen, env, held = on_volume("import", env_text=SQLITE_ENV, origina
 check(isinstance(raised, KeyboardInterrupt) and "back as it was" not in said[0] and f"before-import-{STAMP}" in said[0],
       f"an import interrupted as its verified copy was unmarked said: {said[0]!r}")
 check(f"graph.sqlite.before-import-{STAMP}" in left, f"an import interrupted as its copy was unmarked lost its graph: {left}")
+check("once Docker answers" not in said[0], f"an import interrupted as its copy was unmarked blamed Docker: {said[0]!r}")
+# ...and when Docker's answer to that is lost: the copy may be in place, so the failure says neither that nothing was
+# kept nor that the appliance is back.
+raised, left, seen, env, held = on_volume("import", env_text=SQLITE_ENV, original="original", lose_verified=True)
+check(isinstance(raised, SetupError) and "Nothing was kept" not in str(raised) and "back as it was" not in str(raised)
+      and f"before-import-{STAMP}" in str(raised),
+      f"an import whose unmarking went unanswered said: {raised!r}")
 
 # A failed migration puts back what it set aside in /data/graph too: a journal or SQLite file that was there (the
 # graph a snapshot appliance runs on is its memory.journal, set aside as the target is readied).
@@ -285,6 +297,11 @@ check(left == ["graph.sqlite"] and held == "other" and env.get("VC_EMBABEL_STORE
       and not env.get("GRAPH_EMBABEL_POSTGRES_PREFIX"),
       f"a failed Postgres import touched SQLite or kept its settings: {left} {env}")
 check(worlds["users"] == ["original"], f"a failed Postgres import did not put the worlds back: {worlds}")
+# A server's store that does not answer before the worlds are swapped: the worlds in place are this appliance's own,
+# and stay so — none set aside as the failed copy.
+raised, left, seen, env, held = on_volume("import", env_text=POSTGRES_ENV, original="other", server_fails=True)
+check(isinstance(raised, SetupError) and "back as it was" in str(raised) and worlds["users"] == ["original"]
+      and not worlds["aside"], f"a Postgres import that never swapped moved the worlds: {raised!r} {worlds}")
 raised, left, seen, env, held = on_volume("import", env_text=POSTGRES_ENV, original="other")
 check(raised is None and left == ["graph.sqlite"] and env.get("GRAPH_EMBABEL_POSTGRES_PREFIX", "").endswith(STAMP.replace("-", "_")),
       f"a verified Postgres import: {raised!r} {left} {env}")
@@ -398,6 +415,20 @@ for content in ("", "garbled\ngraph.sqlite.before-migrate-20991231-000000\n"):
             held = f.read()
         check(held == "original" and MARKER not in os.listdir(os.path.join(data, "graph")),
               f"the recovery from the marker {content!r} put back {held!r}")
+
+# The refusal names only what its command puts back: not a report the run set aside with the graph.
+with tempfile.TemporaryDirectory() as data:
+    marked(data, (("graph.sqlite", "half"), (MARKER, f"before-import-{STAMP}\ngraph.sqlite"),
+                  (f"graph.sqlite.before-import-{STAMP}", "original"), (f"store-import.json.before-import-{STAMP}", "{}")))
+    raised, asked, moved = again("migrate", data, SQLITE_ENV)
+    check(f"graph.sqlite.before-import-{STAMP}" in str(raised) and "store-import.json" not in str(raised),
+          f"a refusal named what its command does not put back: {raised!r}")
+# A run that set no graph aside: the refusal says the graph is where .env says, and names nothing to put back.
+with tempfile.TemporaryDirectory() as data:
+    marked(data, (("graph.sqlite", "half"), (MARKER, f"before-migrate-{STAMP}")))
+    raised, asked, moved = again("migrate", data, NEO4J_ENV)
+    check(isinstance(raised, SetupError) and "set no graph aside" in str(raised) and "What it set aside" not in str(raised),
+          f"a refusal after a run that set nothing aside said: {raised!r}")
 
 # Docker not answering the look for a marker: refused, not taken for a volume with none.
 with tempfile.TemporaryDirectory() as data:

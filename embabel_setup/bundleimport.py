@@ -128,13 +128,14 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
         # Ctrl-C too, as graphmigrate: left where it stopped, .env would name a store holding part of the bundle.
         back = _roll_back(mode, service, image, backups, stamp, move.target, swapped, unmarking)
         left = "" if move.target == "sqlite" else storetables.after_rollback(image, move.target, prefix, before)
-        said = ("this appliance is back as it was" if back else
-                "its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
-                f"as *.{set_aside_suffix(BEFORE_IMPORT, stamp)}, to move back once Docker answers")
+        # Not back: Docker went, or the stop landed as a verified copy was unmarked, so the bundle may be in place.
+        said = ("Nothing was kept: this appliance is back as it was" if back else
+                "Its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
+                f"as *.{set_aside_suffix(BEFORE_IMPORT, stamp)}")
         if isinstance(failure, KeyboardInterrupt):
-            print(f"  Interrupted; {said}.{left}")
+            print(f"  Interrupted. {said}.{left}")
             raise
-        raise BundleError(f"{failure}\n  Nothing was kept: {said}.{left}") from failure
+        raise BundleError(f"{failure}\n  {said}.{left}") from failure
     # the credential is written while the app is down, so the server reads it at its next start
     _compose(mode, "stop", service, capture=True)
     report["login"] = login()

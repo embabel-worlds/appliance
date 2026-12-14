@@ -71,7 +71,8 @@ SET_ASIDE_MARKS = (BEFORE_MIGRATE, FAILED_MIGRATE, BEFORE_IMPORT, FAILED_IMPORT)
 _SET_ASIDE = re.compile(r"\.(" + "|".join(map(re.escape, SET_ASIDE_MARKS)) + r")-\d{8}-\d{6}$")
 # In /data/graph from before a `graph migrate` or `embabel import` boot can write a byte there until
 # the copy verified, or until a rollback has set the copy aside: while it is there the files beside it
-# are a half copy, never a graph.
+# are a half copy, never a graph. One name a line: the run's set-aside suffix (`before-migrate-<stamp>` or
+# `before-import-<stamp>`), then each of SQLITE_FILES, and for an import each of WORLD_DIRS, that was in place.
 UNVERIFIED_COPY = "migrate-unverified"
 NEO4J_VARS = ("GRAPH_EMBABEL_IMPORT_NEO4J_URL", "GRAPH_EMBABEL_IMPORT_NEO4J_USERNAME",
               "GRAPH_EMBABEL_IMPORT_NEO4J_PASSWORD")
@@ -393,6 +394,8 @@ def _recovery(marker: list[str], graph: list[str], worlds: list[str]) -> _Recove
     # Unquoted, and nothing any shell expands: refuse_unfinished_copy prints this inside double quotes, for bash, zsh,
     # PowerShell and cmd alike.
     def undo(name: str) -> str:
+        # The run's: set aside. The appliance's: swapped back only while its set-aside copy is there, so a name the
+        # run never moved, or one already put back, stays as it is.
         aside = f"{{ [ ! -e {name} ] || mv {name} {name}.{failed}; }}"
         if name not in held:
             return f"{aside} && "
@@ -402,7 +405,8 @@ def _recovery(marker: list[str], graph: list[str], worlds: list[str]) -> _Recove
               + (f"{{ [ ! -d {WORLD_BASE} ] || {{ cd {WORLD_BASE} && " + "".join(undo(d) for d in WORLD_DIRS)
                  + f"true; }}; }} && cd {GRAPH_DIR} && " if worlds_too else "")
               + "".join(undo(f) for f in SQLITE_FILES) + f"rm {UNVERIFIED_COPY}; fi")
-    kept = [f"{GRAPH_DIR}/{n}" for n in graph if before and n.endswith(f".{before}")] + [f"{WORLD_BASE}/{d}.{before}" for d in swapped]
+    # What the script puts back; a report set aside with the graph stays aside.
+    kept = [f"{GRAPH_DIR}/{f}.{before}" for f in originals] + [f"{WORLD_BASE}/{d}.{before}" for d in swapped]
     return _Recovery(script, failed, originals, swapped, kept)
 
 

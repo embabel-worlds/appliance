@@ -867,8 +867,8 @@ The refusal names the files the unfinished run set aside (`*.before-migrate-<tim
 `*.before-import-<time>`, the worlds' too after an import) and prints the three steps that recover:
 `embabel down`; one `docker run … sh -c "…"` against the data volume that sets the half copy aside
 as `*.failed-<verb>-<time>`, puts those files back (when the run set none aside, the appliance's
-graph is in the store `.env` names) and removes the mark; `embabel up`. The command only moves
-files, the same line works in PowerShell, and it can be run again: cut short, it carries on where it
+graph is in the store `.env` names) and removes the mark; `embabel up`. Past the mark, the command only
+moves files, the same line works in PowerShell, and it can be run again: cut short, it carries on where it
 stopped, and once finished it changes nothing. Then run the verb again.
 
 **The bundled servers.** Without `--url`, the target is a server the appliance runs itself:
