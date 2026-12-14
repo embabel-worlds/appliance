@@ -20,6 +20,8 @@ from .core import APPLIANCE_DIR, SetupError
 from .dockerlib import (
     OVERRIDE_FILE, _compose, _docker, backup_mode, graph_store_bundled, running_mode_names, running_modes,
 )
+from .graphlock import graph_lock
+from .ownfiles import restored_over_path
 from .settings import (
     compose_project, configured_mode, env_file, env_file_value, graph_engine, instance, volume_exists,
     volume_name,
@@ -228,8 +230,16 @@ def _copy_out(dest: str, mode: str) -> None:
             saved.append(filename)
     _write_manifest(dest, saved, volumes, mode)
 def back_up(dest_dir: str = DEFAULT_BACKUP_DIR) -> str:
-    """Copy the appliance into a new timestamped folder under dest_dir."""
+    """Copy the appliance into a new timestamped folder under dest_dir.
+
+    Under the graph lock (graphlock.py): its stop would kill a move's import, and a copy taken mid-move
+    holds a .env naming an engine whose store is half written."""
     require_docker()
+    with graph_lock("a backup"):
+        return _back_up(dest_dir)
+
+
+def _back_up(dest_dir: str) -> str:
     mode = backup_mode()
     # Bring-back is decided by what is running NOW, never assumed: backing up a
     # deliberately stopped appliance must not be the thing that starts it.
@@ -258,9 +268,16 @@ def restore(backup_dir: str) -> str:
     Destructive by definition, and nothing here asks — the CALLER owns the
     confirmation, because the Me app's dialog and the CLI's prompt are the same
     decision asked in two different rooms.
+
+    Under the graph lock, as a backup is: a move's rollback would put its own .env back over this one.
     """
     manifest = inspect_backup(backup_dir)
     require_docker()
+    with graph_lock("a restore"):
+        return _restore(backup_dir, manifest)
+
+
+def _restore(backup_dir: str, manifest: dict) -> str:
     came_from = manifest.get("instance")
     if came_from and came_from != instance():
         # Allowed, and useful — cloning one appliance into a scratch one is half
@@ -288,7 +305,7 @@ def restore(backup_dir: str) -> str:
                     if not f.read().startswith(OVERRIDE_MARKER):
                         raise SetupError(f"{filename} was hand-written, not generated — "
                                          "move it aside yourself, then restore again.")
-            os.replace(current, f"{current}.before-restore")
+            os.replace(current, restored_over_path(current))
         if os.path.exists(replacement):
             shutil.copyfile(replacement, current)
     # A backup's .env from before the pins says nothing about what it ran on, and what

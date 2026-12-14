@@ -588,7 +588,8 @@ Before it touches anything it lists what will go and what will stay, then asks y
 What goes:
 
 - the appliance and all of its data — containers, volumes, sandbox containers it started;
-- its settings: `.env` (your provider key, timezone, realms folder) and the shared-folder override;
+- its settings: `.env` (your provider key, timezone, realms folder), the copies of it a graph move
+  or a restore kept, and the shared-folder override;
 - the `embabel` MCP registration in Claude Code and Codex, only where it points at this
   appliance, and the marked token block setup added to your shell profile for it;
 - the `embabel` command, and the marked PATH line setup added to your shell profile;
@@ -681,9 +682,13 @@ installed before that runs **Neo4j**, and keeps it.
 
 Setup writes the choice into `.env` when it creates the appliance (`GRAPH_TYPE=EMBABEL`;
 export `GRAPH_TYPE=NEO4J` before installing to choose Neo4j), and every `embabel` verb
-writes `GRAPH_TYPE=NEO4J` into an older appliance's `.env` the first time it runs. That
+writes what an older appliance's graph is in into its `.env` the first time it runs. That
 is deliberate: **the engines do not share data**, so an appliance that moved engine would
-open on an empty world behind a login that still works. Switching by hand is choosing a
+open on an empty world behind a login that still works. The one exception is a Neo4j
+appliance whose `.env` names no engine at all: the next `embabel upgrade` (or `embabel up`
+from stopped) onto a server that can (0.4.5 on) moves its graph as `embabel graph migrate --to embabel`
+would, and writes `GRAPH_TYPE=EMBABEL` only once the copy verified; on an older server it
+is pinned to Neo4j, as before. Switching by hand is choosing a
 different, empty graph; switch back and the old one is still there. `MEMORY`, the
 engine's old name, still means `EMBABEL`.
 

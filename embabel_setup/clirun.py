@@ -250,7 +250,9 @@ def cmd_doctor(args) -> int:
         engine = s.canonical_engine(s.env_file_value(s.GRAPH_TYPE_VAR))
         check(f"graph engine {engine or s.graph_engine()}, pinned in {s.env_file()}", engine is not None,
               f"{s.env_file()} has no GRAPH_TYPE line, so an upgrade could move this appliance's graph.\n"
-              f"       Any `{embabel_command('status')}` writes it; if that fails, add GRAPH_TYPE=NEO4J by hand.")
+              f"       Any `{embabel_command('status')}` writes it. A graph still in Neo4j is moved into the engine,\n"
+              f"       verified, at the next `{embabel_command('upgrade')}` or `{embabel_command('up')}` from stopped; "
+              "GRAPH_TYPE=NEO4J keeps it on Neo4j instead.")
         if s.graph_engine() == "EMBABEL" and s.service_container("neo4j", stopped=True):
             print(f"  {s.MIDDOT}  " + s.dim("a Neo4j container from before is still here; the graph in it is not "
                                           "the one this appliance uses"))

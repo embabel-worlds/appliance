@@ -14,6 +14,7 @@ import socket
 
 from .core import APPLIANCE_DIR, MODE_COMPOSE, SetupError
 from .launcher import launcher
+from .ownfiles import is_kept_settings
 
 def default_base() -> str:
     """Where the Me door answers for the instance in play. A function now: the
@@ -386,7 +387,9 @@ def installed_instances() -> list[str]:
     for entry in os.listdir(APPLIANCE_DIR):
         if entry == ENV_FILE:
             found.add(DEFAULT_INSTANCE)
-        elif entry.startswith(f"{ENV_FILE}.") and not entry.endswith((".example", ".before-restore")):
+        # Not a settings file the CLI kept as a way back (ownfiles): read as an instance, every later verb with
+        # no --instance stopped to ask "which one?" after every move and every restore.
+        elif entry.startswith(f"{ENV_FILE}.") and not entry.endswith(".example") and not is_kept_settings(entry):
             found.add(entry[len(ENV_FILE) + 1:])
     # LATE IMPORT, and the one cycle in this package. settings tells dockerlib
     # which project to scope to, so dockerlib imports settings; but an instance
@@ -426,11 +429,13 @@ def ensure_port_block() -> int:
 # The graph engine, as the server spells it. Which one an install runs is decided once
 # and written into .env — see pins.py; these only read the answer.
 GRAPH_TYPE_VAR = "GRAPH_TYPE"
-# What compose falls back to when .env says nothing, matching the compose files. Our
-# own graph, and no longer NEO4J: a fallback naming Neo4j meant an install nobody had
-# stated got Neo4j, which is the one thing it must not get by default. An old install
-# is not left to this — pins._legacy_engine READS which graph its volumes hold and
-# pins that, so Neo4j is something an install has rather than something it is given.
+# What the CLI composes when .env says nothing: the server's own default. Our own graph,
+# and no longer NEO4J: a fallback naming Neo4j meant an install nobody had stated got
+# Neo4j, which is the one thing it must not get by default. An old install is not left
+# to this — graphdecide.decide READS which graph its volumes hold, the server's record
+# first, and an undeclared Neo4j graph runs as NEO4J until it is moved (pins._set_run),
+# so Neo4j is something an install has rather than something it is given. The compose
+# files themselves name GRAPH_TYPE alone, so a hand-run compose leaves it to the server.
 UNPINNED_ENGINE = "EMBABEL"
 # The Embabel engine was called MEMORY before it had a name of its own. The server still
 # accepts that spelling, and so does every reader here, so no .env has to be edited.

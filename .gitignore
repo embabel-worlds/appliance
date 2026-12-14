@@ -12,6 +12,11 @@
 .env.*
 !.env.example
 
+# The lock one command at a time holds on an instance's graph (embabel_setup/graphlock.py). The file
+# stays; only the kernel lock on it means anything.
+.graph-lock
+.graph-lock.*
+
 # Realm credentials, passed into the container wholesale by the optional env_file
 # in both compose files. Same blast radius as .env, same rule.
 secrets.env

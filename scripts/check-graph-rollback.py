@@ -34,12 +34,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from embabel_setup import bundleimport, dockerlib, graphmigrate, pins, settings  # noqa: E402
+from embabel_setup import bundleimport, dockerlib, graphdecide, graphmigrate, graphview, ownfiles, settings  # noqa: E402
 from embabel_setup.core import SetupError  # noqa: E402
 
 failures = []
-# The marker's name, read from the code that writes it; the literal only so this runs against a tree without one.
-MARKER = getattr(graphmigrate, "UNVERIFIED_COPY", "migrate-unverified")
+# The marker's name, from the registry of the CLI's own file names.
+MARKER = ownfiles.UNVERIFIED_COPY
 STAMP = "20261215-000000"
 NEO4J_ENV = "EMBABEL_PORT_BASE=11042\nGRAPH_TYPE=NEO4J\n"
 SQLITE_ENV = "EMBABEL_PORT_BASE=11042\nGRAPH_TYPE=EMBABEL\nVC_EMBABEL_STORE=sqlite\n"
@@ -75,13 +75,18 @@ def run_in(root):
 
 
 def probe(root, files=None):
-    """What pins' store probe reads in /data/graph under [root], after [files] are created there."""
+    """What the store probe (graphview) reads in /data/graph under [root], after [files] are created there: the
+    store's kind when it is a graph the engine decision would take, False when there is none or it is not one (a
+    copy marked unverified), None when the probe could not look."""
     for name in files or ():
         os.makedirs(os.path.join(root, "graph"), exist_ok=True)
         open(os.path.join(root, "graph", name), "w").close()
-    with patch.object(pins, "volume_exists", return_value=True), \
-            patch.object(dockerlib, "_docker", side_effect=lambda *argv, **_k: run_in(root)(argv)):
-        return pins._embabel_store_on_disk()
+    with patch.object(dockerlib, "_docker", side_effect=lambda *argv, **_k: run_in(root)(argv)):
+        seen = graphview._read_data_volume()
+    if seen is graphdecide.UNKNOWN:
+        return None
+    store = seen[1]
+    return store.kind if store is not None and store.verified else False
 
 
 def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, blip=False,
@@ -332,6 +337,10 @@ def again(verb, data, env_text, docker_up=True, instance=None):
                   patch.object(bundleimport, "_compose", side_effect=record), patch.object(bundleimport, "_helper", side_effect=record),
                   patch.object(bundleimport, "_unpack", side_effect=record), patch.object(bundleimport, "_bundle_tool", side_effect=record),
                   patch.object(graphmigrate, "service_container", side_effect=record),
+                  # Past the refusal: plan's look at the install (graphview) asks Docker, here one that does not answer, and an
+                  # import gets as far as its boot, which stops there; neither is this machine's Docker.
+                  patch.object(dockerlib, "_docker", return_value=None),
+                  patch.object(bundleimport, "_follow", side_effect=SetupError("past the refusal")),
                   patch.object(bundleimport, "read_manifest", return_value={"format": bundleimport.FORMAT}),
                   patch.object(bundleimport, "mode_image", return_value="image"), contextlib.redirect_stdout(io.StringIO())):
             stack.enter_context(p)
