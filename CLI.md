@@ -863,7 +863,7 @@ the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<
 While the mark is there, `embabel graph migrate` and `embabel import` refuse before they stop or
 move anything: a second run would set the half copy aside as if it were the appliance's graph and,
 failing too, put it back as one. They refuse too when Docker does not answer the look for the mark.
-The refusal names the files the unfinished run set aside (`*.before-migrate-<time>` or
+The refusal names the graph files the unfinished run set aside (`*.before-migrate-<time>` or
 `*.before-import-<time>`, the worlds' too after an import) and prints the three steps that recover:
 `embabel down`; one `docker run … sh -c "…"` against the data volume that sets the half copy aside
 as `*.failed-<verb>-<time>`, puts those files back (when the run set none aside, the appliance's

@@ -257,7 +257,7 @@ check("once Docker answers" not in said[0], f"an import interrupted as its copy 
 # kept nor that the appliance is back.
 raised, left, seen, env, held = on_volume("import", env_text=SQLITE_ENV, original="original", lose_verified=True)
 check(isinstance(raised, SetupError) and "Nothing was kept" not in str(raised) and "back as it was" not in str(raised)
-      and f"before-import-{STAMP}" in str(raised),
+      and f"before-import-{STAMP}, to move back" in str(raised),
       f"an import whose unmarking went unanswered said: {raised!r}")
 
 # A failed migration puts back what it set aside in /data/graph too: a journal or SQLite file that was there (the
