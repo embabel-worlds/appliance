@@ -78,11 +78,13 @@ def probe(root, files=None):
 
 
 def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, blip=False,
-              env_text=NEO4J_ENV, original=None):
+              env_text=NEO4J_ENV, original=None, volume=None):
     """One `embabel import` or `graph migrate --to embabel` (from Neo4j) against a scratch data volume. [original] is a
-    graph.sqlite already in /data/graph; [blip], Docker gone only for the first look at the volume. Returns (what was raised, the files left in /data/graph, what the probe read
-    there, .env after, graph.sqlite's contents after)."""
-    with tempfile.TemporaryDirectory() as checkout, tempfile.TemporaryDirectory() as data:
+    graph.sqlite already in /data/graph; [blip], Docker gone only for the first look at the volume; [volume], a scratch
+    data volume to leave behind for a second run. Returns (what was raised, the files left in /data/graph, what the
+    probe read there, .env after, graph.sqlite's contents after)."""
+    with tempfile.TemporaryDirectory() as checkout, \
+            (contextlib.nullcontext(volume) if volume else tempfile.TemporaryDirectory()) as data:
         with open(os.path.join(checkout, ".env"), "w") as f:
             f.write(env_text)
         graph = os.path.join(data, "graph")
@@ -224,6 +226,13 @@ check(env.get("GRAPH_TYPE") == "EMBABEL", f"a cut-short import rollback left .en
 check(isinstance(raised, SetupError) and "back as it was" not in str(raised) and f"before-import-{STAMP}" in str(raised),
       f"a cut-short import rollback said: {raised!r}")
 
+# A failed migration puts back what it set aside in /data/graph too: a journal or SQLite file that was there (the
+# graph a snapshot appliance runs on is its memory.journal, set aside as the target is readied).
+raised, left, seen, env, held = on_volume("migrate", fail="The import did not verify", original="original")
+check(isinstance(raised, SetupError) and held == "original" and MARKER not in left
+      and not any(".before-migrate-" in n for n in left),
+      f"a failed migration did not put back the SQLite file it set aside: {held!r} {left}")
+
 # The worlds go back with the graph: the bundle's set aside as failed-import, this appliance's in place again.
 raised, left, seen, env, held = on_volume("import", fail="The import did not verify", env_text=SQLITE_ENV,
                                           original="original")
@@ -257,6 +266,92 @@ check(worlds["users"] == ["original"], f"a failed Postgres import did not put th
 raised, left, seen, env, held = on_volume("import", env_text=POSTGRES_ENV, original="other")
 check(raised is None and left == ["graph.sqlite"] and env.get("GRAPH_EMBABEL_POSTGRES_PREFIX", "").endswith(STAMP.replace("-", "_")),
       f"a verified Postgres import: {raised!r} {left} {env}")
+
+# ── a run on top of one whose rollback was cut short ──
+# The half copy is still marked. A second run used to set it aside as this appliance's graph and, failing too, put it
+# back and take the mark off, so the half copy then read as the store. Both verbs refuse before anything stops or
+# moves, and the refusal's own recovery command puts the volume right.
+def tree(root):
+    return sorted(os.path.relpath(os.path.join(d, n), root) for d, dirs, files in os.walk(root) for n in dirs + files)
+
+
+def again(verb, data, env_text):
+    """[verb] run again on [data], after a first run's rollback was cut short. Returns (what it raised, what it asked
+    Docker or compose to do, whether the volume changed)."""
+    asked = []
+    record = lambda *argv, **_k: asked.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E731
+    before = tree(data)
+    with tempfile.TemporaryDirectory() as checkout, contextlib.ExitStack() as stack:
+        with open(os.path.join(checkout, ".env"), "w") as f:
+            f.write(env_text)
+        for p in (patch.object(settings, "APPLIANCE_DIR", checkout),
+                  patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "GRAPH_TYPE"}, clear=True),
+                  patch.object(graphmigrate, "_in_data_volume", side_effect=lambda script, **_k: run_in(data)(["sh", "-c", script])),
+                  patch.object(graphmigrate, "_compose", side_effect=record), patch.object(graphmigrate, "_docker", side_effect=record),
+                  patch.object(bundleimport, "_compose", side_effect=record), patch.object(bundleimport, "_helper", side_effect=record),
+                  patch.object(bundleimport, "_unpack", side_effect=record), patch.object(bundleimport, "_bundle_tool", side_effect=record),
+                  patch.object(graphmigrate, "service_container", side_effect=record),
+                  patch.object(bundleimport, "read_manifest", return_value={"format": bundleimport.FORMAT}),
+                  patch.object(bundleimport, "mode_image", return_value="image"), contextlib.redirect_stdout(io.StringIO())):
+            stack.enter_context(p)
+        settings.use_instance(settings.DEFAULT_INSTANCE)
+        try:
+            if verb == "import":
+                bundleimport.import_bundle("bundle.tar.zst", "worlds")
+            else:
+                graphmigrate.plan("worlds", "embabel", None, None)
+            raised = None
+        except Exception as e:  # past the refusal, the patches above are no Docker to run on
+            raised = e
+    return raised, asked, tree(data) != before
+
+
+def recover(data, refusal):
+    """The data-volume command the refusal gives, run against [data]."""
+    script = re.search(r"sh -c '([^']*)'", str(refusal))
+    if script:
+        run_in(data)(["sh", "-c", script.group(1)])
+    return script is not None
+
+
+for verb, env_text, original in (("import", SQLITE_ENV, "original"), ("migrate", NEO4J_ENV, None)):
+    mark = "before-import" if verb == "import" else "before-migrate"
+    with tempfile.TemporaryDirectory() as data:
+        on_volume(verb, fail="The app stopped", docker_dies=True, env_text=env_text, original=original, volume=data)
+        raised, asked, moved = again(verb, data, env_text)
+        check(isinstance(raised, SetupError) and "Nothing was changed" in str(raised) and MARKER in str(raised),
+              f"{verb} on top of a cut-short one was not refused: {raised!r}")
+        check(not asked and not moved, f"{verb} refused on top of a cut-short one still did {asked}, volume changed: {moved}")
+        if original:
+            check(f"graph.sqlite.{mark}-{STAMP}" in str(raised),
+                  f"{verb}'s refusal did not name what the earlier run set aside: {raised!r}")
+        check(recover(data, raised), f"{verb}'s refusal gave no command to recover: {raised!r}")
+        graph = os.listdir(os.path.join(data, "graph"))
+        sqlite = os.path.join(data, "graph", "graph.sqlite")
+        held = open(sqlite).read() if os.path.exists(sqlite) else None
+        check(MARKER not in graph and held == original and probe(data) == ("sqlite" if original else False)
+              and any(n.startswith(f"graph.sqlite.failed-{verb}-") for n in graph),
+              f"{verb}'s recovery left {sorted(graph)}, graph.sqlite {held!r}")
+        if verb == "import":
+            users = os.path.join(data, "embabel", "assistant", "users")
+            check(os.listdir(users) == ["original"], f"the import's recovery did not put the worlds back: {os.listdir(users)}")
+        raised, asked, moved = again(verb, data, env_text)
+        check(not (isinstance(raised, SetupError) and MARKER in str(raised)),
+              f"{verb} was still refused after the recovery: {raised!r}")
+
+# A marker that names no run: the oldest set-aside graph is the one that was there before any of them.
+with tempfile.TemporaryDirectory() as data:
+    os.makedirs(os.path.join(data, "graph"))
+    for name, held in (("graph.sqlite", "half"), (MARKER, ""), ("graph.sqlite.before-import-20261201-000000", "original"),
+                       ("graph.sqlite.before-import-20261210-000000", "half")):
+        with open(os.path.join(data, "graph", name), "w") as f:
+            f.write(held)
+    raised, asked, moved = again("migrate", data, SQLITE_ENV)
+    check(isinstance(raised, SetupError) and "before-import-20261201-000000" in str(raised) and not asked and not moved,
+          f"a refusal on an unnamed marker did not name the oldest set-aside graph: {raised!r}")
+    recover(data, raised)
+    with open(os.path.join(data, "graph", "graph.sqlite")) as f:
+        check(f.read() == "original", "the recovery from an unnamed marker did not put the oldest graph back")
 
 # ── the probe: a marked directory, and what this CLI set aside, are not stores ──
 with tempfile.TemporaryDirectory() as data:

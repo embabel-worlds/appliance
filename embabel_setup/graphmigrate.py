@@ -26,7 +26,8 @@ A SQLITE COPY IS MARKED UNVERIFIED. The import boot writes /data/graph/graph.sql
 verifies, and a rollback can be cut short (Docker gone, a second Ctrl-C) before it sets that copy aside.
 So [UNVERIFIED_COPY] goes into /data/graph before the boot can write a byte there, and comes out only
 once the copy verified, or once a rollback has set the copy aside: while it is there, the store probe
-(pins._embabel_store_on_disk) reads the directory as holding no graph. `embabel import` shares this.
+(pins._embabel_store_on_disk) reads the directory as holding no graph, and both verbs refuse to start
+(refuse_unfinished_copy). `embabel import` shares this.
 """
 
 from __future__ import annotations
@@ -125,6 +126,7 @@ class Move:
 
 def plan(mode: str, to: str, url: str | None, username: str | None) -> Move:
     """What `--to` asks of this appliance, refused before anything is touched when it cannot be done."""
+    refuse_unfinished_copy()
     target = stores.TARGETS[to]
     if graph_engine() == "NEO4J":
         neo4j = service_container("neo4j", stopped=True)
@@ -262,7 +264,8 @@ def _roll_back(move: Move, backups: tuple[str, str | None], stamp: str, created:
     try:
         _compose(move.mode, "stop", move.service, capture=True)
         if move.target == "sqlite":
-            _drop_copy(set_aside_suffix(FAILED_MIGRATE, stamp))
+            # what _prepare_target set aside goes back: a snapshot appliance's own journal is among it
+            _drop_copy(set_aside_suffix(FAILED_MIGRATE, stamp), restore=set_aside_suffix(BEFORE_MIGRATE, stamp))
         elif created:
             stores.remove_bundled(move.target)
         else:
@@ -324,8 +327,53 @@ def _moves(names, suffix: str) -> str:
 def _mark_copy(names: list[str], suffix: str) -> None:
     """[names] set aside and /data/graph marked unverified, before an import boot can write a byte there: a copy nobody
     verified never reads as a graph (pins), whatever stops the rollback that would set it aside."""
-    if not _set_aside(names, suffix, then=f"touch {UNVERIFIED_COPY}"):
+    # The marker names the run, so a later one refused on it can say what to put back (refuse_unfinished_copy).
+    if not _set_aside(names, suffix, then=f"echo {suffix} > {UNVERIFIED_COPY}"):
         raise SetupError("The data volume could not be prepared for the copy — is Docker running?")
+
+
+def refuse_unfinished_copy() -> None:
+    """Refused, before anything stops or moves, while /data/graph is still marked from a copy whose rollback was cut
+    short. Another run would set that half copy aside as if it were this appliance's graph and, if it failed too, put
+    it back as one and take the mark off. The refusal names what the earlier run set aside and the command that puts
+    it back; with Docker not answering there is nothing to read, and the run fails at its own first step instead."""
+    from .bundle import WORLD_BASE  # late: bundle imports this module
+    from .bundleimport import WORLD_DIRS
+    run = _in_data_volume(f"cd {GRAPH_DIR} 2>/dev/null && [ -e {UNVERIFIED_COPY} ] || exit 0; "
+                          f"cat {UNVERIFIED_COPY}; echo; ls -a; echo /; ls -a {WORLD_BASE} 2>/dev/null; true")
+    if run is None or run.returncode != 0 or not run.stdout.strip():
+        return
+    head, _, rest = run.stdout.partition("\n")
+    graph, _, worlds = rest.partition("\n/\n")
+    graph, worlds = graph.split(), worlds.split()
+    run_stamp = re.compile(r"(" + re.escape(BEFORE_MIGRATE) + "|" + re.escape(BEFORE_IMPORT) + r")-(\d{8}-\d{6})")
+    # A marker written before it named the run: the oldest stamp set aside is the graph that was there first.
+    named = run_stamp.fullmatch(head.strip()) or min(
+        (m for n in graph if is_set_aside(n) and (m := run_stamp.search(n))), key=lambda m: m.group(2), default=None)
+    before = named.group(0) if named else None
+    failed = set_aside_suffix(FAILED_IMPORT if named and named.group(1) == BEFORE_IMPORT else FAILED_MIGRATE,
+                              named.group(2) if named else datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    originals = [f for f in SQLITE_FILES if before and f"{f}.{before}" in graph]
+    script = (f"cd {GRAPH_DIR} && {_moves(SQLITE_FILES, failed)} "
+              + "".join(f'mv "{f}.{before}" "{f}" && ' for f in originals) + f"rm {UNVERIFIED_COPY}")
+    swapped = [d for d in WORLD_DIRS if before and f"{d}.{before}" in worlds]
+    if swapped:
+        script += f" && cd {WORLD_BASE} && {_moves(swapped, failed)} " + " && ".join(f'mv "{d}.{before}" "{d}"' for d in swapped)
+    kept = [f"{GRAPH_DIR}/{n}" for n in graph if before and n.endswith(f".{before}")] + [f"{WORLD_BASE}/{d}.{before}" for d in swapped]
+    if originals:
+        what = ("  What it set aside is on the data volume: " + ", ".join(kept) + ".\n  To put it back, and the half "
+                f"copy aside as *.{failed}:")
+    else:
+        what = (f"  It set no graph aside in {GRAPH_DIR}: this appliance's graph is in the store .env names.\n"
+                f"  To set the half copy aside as *.{failed}:")
+    raise SetupError(
+        f"{GRAPH_DIR} holds a copy an earlier `graph migrate` or `embabel import` began and never finished: its "
+        f"rollback was cut short, and the copy is still marked unverified ({GRAPH_DIR}/{UNVERIFIED_COPY}). Another "
+        f"run would take that half copy for this appliance's graph. Nothing was changed.\n{what}\n"
+        f"    {embabel_command('down')}\n"
+        f"    docker run --rm -v {volume_name(DATA_VOLUME)}:/data {BACKUP_HELPER_IMAGE} sh -c '{script}'\n"
+        f"    {embabel_command('up')}\n"
+        "  then run this again.")
 
 
 def _copy_verified() -> None:

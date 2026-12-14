@@ -31,7 +31,7 @@ from .core import MODE_SERVICE, SetupError
 from .dockerlib import _compose, _docker, service_container
 from .graphmigrate import (
     BEFORE_IMPORT, FAILED_IMPORT, SQLITE_FILES, STORE_REPORT, STORE_VARS, Move, _copy_verified, _drop_copy, _follow,
-    _keep, _mark_copy, _put_back, _set_aside, set_aside_suffix,
+    _keep, _mark_copy, _put_back, _set_aside, refuse_unfinished_copy, set_aside_suffix,
 )
 from .settings import embabel_command, GRAPH_TYPE_VAR, env_file_value, graph_engine, set_env_var
 from .versions import mode_image
@@ -62,6 +62,7 @@ def import_bundle(path: str, mode: str, login: str | None = None, confirm=None) 
     """Take the bundle at [path] into this appliance; returns the server's verified report, with what else was done."""
     manifest = read_manifest(path)
     check_compatible(manifest)
+    refuse_unfinished_copy()
     if confirm and not confirm(manifest):
         raise BundleError("Nothing was changed.")
     image = mode_image(mode)

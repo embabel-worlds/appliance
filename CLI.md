@@ -856,7 +856,17 @@ A copy into the SQLite file is marked unverified (`/data/graph/migrate-unverifie
 import boot can write to it, and the mark comes off only once the copy verified, or once a
 rollback has set the copy aside. If the rollback is cut short (Docker stops, a second Ctrl-C), the
 half copy stays marked, and the CLI never takes it, or a file it set aside, for the appliance's
-graph. `.env` and `secrets.env` are put back however the rollback ends.
+graph. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
+the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<time>`.
+
+While the mark is there, `embabel graph migrate` and `embabel import` refuse before they stop or
+move anything: a second run would set the half copy aside as if it were the appliance's graph and,
+failing too, put it back as one. The refusal names the files the unfinished run set aside
+(`*.before-migrate-<time>` or `*.before-import-<time>`, the worlds' too after an import) and prints
+the three steps that recover: `embabel down`; one `docker run … sh -c '…'` against the data volume
+that sets the half copy aside as `*.failed-<verb>-<time>`, puts those files back (when the run set
+none aside, the appliance's graph is in the store `.env` names) and removes the mark; `embabel up`.
+Then run the verb again.
 
 **The bundled servers.** Without `--url`, the target is a server the appliance runs itself:
 `graph-postgres` (Postgres 17) or `graph-oracle` (Oracle Database 23ai Free, a several-GB image
@@ -966,7 +976,8 @@ what it holds, and asks. Then:
    On Postgres or Oracle the tables the attempt wrote under its new prefix are dropped (only when
    that prefix held nothing before it); if the drop cannot be made, the message names the prefix to
    drop by hand. A SQLite copy is marked unverified, as a migration's is, until it verifies or is
-   set aside.
+   set aside; while a cut-short one is still marked, the import refuses to start and says how to
+   recover (see `embabel graph migrate`).
 
 This appliance's settings, keys and credentials are kept. A bundle carries no passwords, so the
 imported users have none here: `--login ann` sets one for `ann` (asked for, or read from
