@@ -103,10 +103,12 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
     move = Move(mode, _target_store(), "bundle")
     prefix = _import_prefix(stamp)
     before = None
+    swapped = False
     try:
         _prepare_store(move.target, stamp, was_neo4j)
         if move.target != "sqlite":
             before = storetables.tables_under(image, move.target, prefix)
+        swapped = True
         _swap_worlds(image, staging, stamp)
         os.environ.update(dict(zip(STORE_VARS, ("sqlite", f"{staging}/graph/graph.sqlite"))))
         try:
@@ -122,11 +124,11 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
             _copy_verified()
     except (SetupError, KeyboardInterrupt) as failure:
         # Ctrl-C too, as graphmigrate: left where it stopped, .env would name a store holding part of the bundle.
-        back = _roll_back(mode, service, image, backups, stamp, move.target)
+        back = _roll_back(mode, service, image, backups, stamp, move.target, swapped)
         left = "" if move.target == "sqlite" else storetables.after_rollback(image, move.target, prefix, before)
         said = ("this appliance is back as it was" if back else
-                "its settings are back, but not all of its graph and worlds: they are on the data volume as "
-                f"*.{set_aside_suffix(BEFORE_IMPORT, stamp)}, to move back once Docker answers")
+                "its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
+                f"as *.{set_aside_suffix(BEFORE_IMPORT, stamp)}, to move back once Docker answers")
         if isinstance(failure, KeyboardInterrupt):
             print(f"  Interrupted; {said}.{left}")
             raise
@@ -199,8 +201,10 @@ def _check(report: dict, manifest: dict) -> None:
                          f"the import wrote {report.get('nodes')} and {report.get('relationships')}.")
 
 
-def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str) -> bool:
-    """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were."""
+def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str, swapped: bool) -> bool:
+    """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were. The
+    worlds are touched only once [swapped] says _swap_worlds began: before that, the ones in place are this
+    appliance's own, and setting them aside would strand them."""
     print("  ! Rolling back.")
     failed, before = set_aside_suffix(FAILED_IMPORT, stamp), set_aside_suffix(BEFORE_IMPORT, stamp)
     # The old .env goes back however this ends (Docker gone, a second Ctrl-C), as graphmigrate's rollback. The graph
@@ -211,7 +215,7 @@ def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target:
         graph = _drop_copy(failed, restore=before) if target == "sqlite" else True
         undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
                           for d in WORLD_DIRS)
-        worlds = _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
+        worlds = not swapped or _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
     finally:
         _put_back(backups)
     _compose(mode, "up", "-d", capture=True)

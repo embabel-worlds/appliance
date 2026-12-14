@@ -312,9 +312,13 @@ def _in_data_volume(script: str, timeout: int = 300) -> subprocess.CompletedProc
 def _set_aside(names: list[str], suffix: str, then: str = "") -> bool:
     """Each of [names] on the engine's path moves to `<name>.<suffix>`: nothing anybody might want is
     deleted to make room. [then] runs only once every one of them moved; whether all of it happened."""
-    moves = " ".join(f'{{ [ ! -e "{f}" ] || mv "{f}" "{f}.{suffix}"; }} &&' for f in names)
-    run = _in_data_volume(f'mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {moves} {then or "true"}')
+    run = _in_data_volume(f'mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {_moves(names, suffix)} {then or "true"}')
     return run is not None and run.returncode == 0
+
+
+def _moves(names, suffix: str) -> str:
+    """The shell that moves each of [names] that is there to `<name>.<suffix>`, each step `&&`-chained to the next."""
+    return " ".join(f'{{ [ ! -e "{f}" ] || mv "{f}" "{f}.{suffix}"; }} &&' for f in names)
 
 
 def _mark_copy(names: list[str], suffix: str) -> None:
@@ -333,10 +337,12 @@ def _copy_verified() -> None:
 def _drop_copy(suffix: str, restore: str = "") -> bool:
     """A rollback's: the copy set aside, then what [restore] names (the suffix the files before it were set aside
     under) put back, and only then the marker removed — left wherever this stops, the files are still no graph.
-    Whether all of it happened."""
+    Whether all of it happened. With no marker there is no copy (_mark_copy stopped before writing one), and the
+    files in place are the ones that were there before: setting them aside would strand them."""
     back = "".join(f'{{ [ ! -e "{f}.{restore}" ] || mv "{f}.{restore}" "{f}"; }} && '
                    for f in SQLITE_FILES if restore)
-    return _set_aside(list(SQLITE_FILES), suffix, then=f"{back}rm -f {UNVERIFIED_COPY}")
+    return _set_aside([], "", then=f'{{ [ ! -e {UNVERIFIED_COPY} ] || {{ {_moves(SQLITE_FILES, suffix)} true; }}; }} && '
+                                   f'{back}rm -f {UNVERIFIED_COPY}')
 
 
 def _put_back(backups: tuple[str, str | None]) -> None:

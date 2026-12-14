@@ -19,6 +19,7 @@ itself, which check-store-rollback.py and the server's tests cover.
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,10 @@ MARKER = getattr(graphmigrate, "UNVERIFIED_COPY", "migrate-unverified")
 STAMP = "20261215-000000"
 NEO4J_ENV = "EMBABEL_PORT_BASE=11042\nGRAPH_TYPE=NEO4J\n"
 SQLITE_ENV = "EMBABEL_PORT_BASE=11042\nGRAPH_TYPE=EMBABEL\nVC_EMBABEL_STORE=sqlite\n"
+POSTGRES_ENV = "EMBABEL_PORT_BASE=11042\nGRAPH_TYPE=EMBABEL\nVC_EMBABEL_STORE=postgres\n"
+# What an import's worlds swap left in /data/embabel/assistant/users, filled by on_volume: "original" is this
+# appliance's, "bundle" the bundle's.
+worlds = {}
 
 
 def check(ok: bool, message: str) -> None:
@@ -56,7 +61,7 @@ def env_of(text):
 def run_in(root):
     """`docker run … -v <volume>:/data <helper> sh -c <script>`, run here with /data moved to [root]."""
     def run(argv):
-        script = argv[-1].replace("/data", root)
+        script = re.sub(r"(?<![\w.])/data\b", root, argv[-1])  # not the data in /data/staging/data
         done = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
         return subprocess.CompletedProcess(argv, done.returncode, done.stdout.replace(root, "/data"), done.stderr)
     return run
@@ -72,10 +77,10 @@ def probe(root, files=None):
         return pins._embabel_store_on_disk()
 
 
-def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False,
+def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, blip=False,
               env_text=NEO4J_ENV, original=None):
     """One `embabel import` or `graph migrate --to embabel` (from Neo4j) against a scratch data volume. [original] is a
-    graph.sqlite already in /data/graph. Returns (what was raised, the files left in /data/graph, what the probe read
+    graph.sqlite already in /data/graph; [blip], Docker gone only for the first look at the volume. Returns (what was raised, the files left in /data/graph, what the probe read
     there, .env after, graph.sqlite's contents after)."""
     with tempfile.TemporaryDirectory() as checkout, tempfile.TemporaryDirectory() as data:
         with open(os.path.join(checkout, ".env"), "w") as f:
@@ -85,16 +90,29 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
             os.makedirs(graph)
             with open(os.path.join(graph, "graph.sqlite"), "w") as f:
                 f.write(original)
-        docker = {"up": not prepare_fails}
+        docker = {"up": not (prepare_fails or blip)}
         calls = {"stops": 0}
+        for where, held in (("embabel/assistant/users", "original"), ("staging/data/users", "bundle")):
+            os.makedirs(os.path.join(data, where))
+            open(os.path.join(data, where, held), "w").close()
 
         def in_volume(script, timeout=300):
-            return run_in(data)(["sh", "-c", script]) if docker["up"] else None
+            if not docker["up"]:
+                docker["up"] = blip
+                return None
+            return run_in(data)(["sh", "-c", script])
+
+        def helper(_image, script, **_kwargs):
+            if not docker["up"]:
+                return subprocess.CompletedProcess([], 125, b"", b"Cannot connect to the Docker daemon")
+            done = run_in(data)(["sh", "-c", script])
+            return subprocess.CompletedProcess([], done.returncode, done.stdout.encode(), done.stderr.encode())
 
         def boot(*_args):
-            os.makedirs(graph, exist_ok=True)
-            with open(os.path.join(graph, "graph.sqlite"), "w") as f:
-                f.write("half")   # the copy, half written
+            if settings.env_file_value("VC_EMBABEL_STORE") != "postgres":   # a server's store is written over there
+                os.makedirs(graph, exist_ok=True)
+                with open(os.path.join(graph, "graph.sqlite"), "w") as f:
+                    f.write("half")   # the copy, half written
             if docker_dies:
                 docker["up"] = False
             if fail is KeyboardInterrupt:
@@ -116,7 +134,10 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
                   patch.object(graphmigrate.stores, "configure", return_value=False),
                   contextlib.redirect_stdout(io.StringIO())]
         if verb == "import":
-            own = [patch.object(bundleimport, "_helper", return_value=subprocess.CompletedProcess([], 0, b"", b"")), patch.object(bundleimport, "_swap_worlds"),
+            own = [patch.object(bundleimport, "_helper", side_effect=helper),
+                   patch.object(bundleimport.stores, "bundled_service", return_value=None),
+                   patch.object(bundleimport.storetables, "tables_under", return_value=[]),
+                   patch.object(bundleimport.storetables, "after_rollback", return_value=""),
                    patch.object(bundleimport, "_follow", side_effect=boot), patch.object(bundleimport, "_check"),
                    patch.object(bundleimport, "_stop_neo4j"), patch.object(bundleimport, "_compose", side_effect=compose)]
         else:
@@ -134,6 +155,10 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
             except (SetupError, KeyboardInterrupt) as e:
                 raised = e
             env = env_of(open(os.path.join(checkout, ".env")).read())
+        users = os.path.join(data, "embabel", "assistant", "users")
+        worlds.clear()
+        worlds.update(users=sorted(os.listdir(users)) if os.path.isdir(users) else None,
+                      aside=sorted(n for n in os.listdir(os.path.dirname(users)) if n != "users"))
         seen = probe(data)
         left = sorted(os.listdir(graph)) if os.path.isdir(graph) else []
         sqlite = os.path.join(graph, "graph.sqlite")
@@ -198,6 +223,40 @@ check(held == "half" and f"graph.sqlite.before-import-{STAMP}" in left and seen 
 check(env.get("GRAPH_TYPE") == "EMBABEL", f"a cut-short import rollback left .env on {env.get('GRAPH_TYPE')!r}")
 check(isinstance(raised, SetupError) and "back as it was" not in str(raised) and f"before-import-{STAMP}" in str(raised),
       f"a cut-short import rollback said: {raised!r}")
+
+# The worlds go back with the graph: the bundle's set aside as failed-import, this appliance's in place again.
+raised, left, seen, env, held = on_volume("import", fail="The import did not verify", env_text=SQLITE_ENV,
+                                          original="original")
+check(worlds["users"] == ["original"] and f"users.failed-import-{STAMP}" in worlds["aside"]
+      and f"users.before-import-{STAMP}" not in worlds["aside"],
+      f"a failed import did not put this appliance's worlds back: {worlds}")
+# A verified import keeps the bundle's worlds, this appliance's set aside.
+on_volume("import", env_text=SQLITE_ENV, original="original")
+check(worlds["users"] == ["bundle"] and f"users.before-import-{STAMP}" in worlds["aside"],
+      f"a verified import did not keep the bundle's worlds: {worlds}")
+# Docker gone for a moment as the store is readied, back for the rollback: nothing had been set aside, so nothing is
+# set aside as the failed copy either — not the graph, not the worlds, still in place.
+raised, left, seen, env, held = on_volume("import", blip=True, env_text=SQLITE_ENV, original="original")
+check(isinstance(raised, SetupError) and "back as it was" in str(raised), f"an import that never began said: {raised!r}")
+check(held == "original" and seen == "sqlite" and not any("failed-import" in n for n in left),
+      f"an import that never began set this appliance's graph aside: {held!r} {left} read as {seen!r}")
+check(worlds["users"] == ["original"] and not worlds["aside"],
+      f"an import that never began set this appliance's worlds aside: {worlds}")
+# Docker gone for good: the message does not say the graph was set aside when it may not have been.
+raised, left, seen, env, held = on_volume("import", prepare_fails=True, env_text=SQLITE_ENV, original="original")
+check(held == "original" and isinstance(raised, SetupError) and "may not be" in str(raised),
+      f"an import whose rollback could not reach Docker said: {raised!r}, graph.sqlite {held!r}")
+# Into a server's store (Postgres): no SQLite file is set aside, marked or put back, and the worlds still are.
+raised, left, seen, env, held = on_volume("import", fail="The import did not verify", env_text=POSTGRES_ENV,
+                                          original="other")
+check(isinstance(raised, SetupError) and "back as it was" in str(raised), f"a failed Postgres import said: {raised!r}")
+check(left == ["graph.sqlite"] and held == "other" and env.get("VC_EMBABEL_STORE") == "postgres"
+      and not env.get("GRAPH_EMBABEL_POSTGRES_PREFIX"),
+      f"a failed Postgres import touched SQLite or kept its settings: {left} {env}")
+check(worlds["users"] == ["original"], f"a failed Postgres import did not put the worlds back: {worlds}")
+raised, left, seen, env, held = on_volume("import", env_text=POSTGRES_ENV, original="other")
+check(raised is None and left == ["graph.sqlite"] and env.get("GRAPH_EMBABEL_POSTGRES_PREFIX", "").endswith(STAMP.replace("-", "_")),
+      f"a verified Postgres import: {raised!r} {left} {env}")
 
 # ── the probe: a marked directory, and what this CLI set aside, are not stores ──
 with tempfile.TemporaryDirectory() as data:
