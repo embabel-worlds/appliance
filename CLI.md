@@ -980,7 +980,8 @@ what it holds, and asks. Then:
    that prefix held nothing before it); if the drop cannot be made, the message names the prefix to
    drop by hand. A SQLite copy is marked unverified, as a migration's is, until it verifies or is
    set aside; while a cut-short one is still marked, the import refuses to start and says how to
-   recover (see `embabel graph migrate`).
+   recover (see `embabel graph migrate`). A Ctrl-C just as a verified copy is unmarked can leave the
+   bundle in place; the message then says so, and this appliance's files stay as `*.before-import-<time>`.
 
 This appliance's settings, keys and credentials are kept. A bundle carries no passwords, so the
 imported users have none here: `--login ann` sets one for `ann` (asked for, or read from

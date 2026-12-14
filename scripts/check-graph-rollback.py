@@ -47,6 +47,8 @@ POSTGRES_ENV = "EMBABEL_PORT_BASE=11042\nGRAPH_TYPE=EMBABEL\nVC_EMBABEL_STORE=po
 # What an import's worlds swap left in /data/embabel/assistant/users, filled by on_volume: "original" is this
 # appliance's, "bundle" the bundle's.
 worlds = {}
+# What the run printed (an interrupted run says how it ended there, not in what it raises).
+said = []
 
 
 def check(ok: bool, message: str) -> None:
@@ -83,10 +85,11 @@ def probe(root, files=None):
 
 
 def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, blip=False,
-              env_text=NEO4J_ENV, original=None, volume=None, worlds_fail=False):
+              env_text=NEO4J_ENV, original=None, volume=None, worlds_fail=False, interrupt_verified=False):
     """One `embabel import` or `graph migrate --to embabel` (from Neo4j) against a scratch data volume. [original] is a
     graph.sqlite already in /data/graph; [blip], Docker gone only for the first look at the volume; [volume], a scratch
-    data volume to leave behind for a second run; [worlds_fail], the import rollback's moves failing. Returns (what was raised, the files left in /data/graph, what the
+    data volume to leave behind for a second run; [worlds_fail], the import rollback's moves failing;
+    [interrupt_verified], Ctrl-C as the marker comes off a verified copy, after the volume did it. Returns (what was raised, the files left in /data/graph, what the
     probe read there, .env after, graph.sqlite's contents after)."""
     with tempfile.TemporaryDirectory() as checkout, \
             (contextlib.nullcontext(volume) if volume else tempfile.TemporaryDirectory()) as data:
@@ -110,7 +113,10 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
             if not docker["up"]:
                 docker["up"] = blip
                 return None
-            return run_in(data)(["sh", "-c", script])
+            done = run_in(data)(["sh", "-c", script])
+            if interrupt_verified and re.search(rf"rm -f \S*{MARKER}", script):
+                raise KeyboardInterrupt
+            return done
 
         def helper(_image, script, **_kwargs):
             if not docker["up"]:
@@ -142,7 +148,7 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
                   patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "GRAPH_TYPE"}, clear=True),
                   patch.object(graphmigrate, "_in_data_volume", side_effect=in_volume),
                   patch.object(graphmigrate.stores, "configure", return_value=False),
-                  contextlib.redirect_stdout(io.StringIO())]
+                  contextlib.redirect_stdout(out := io.StringIO())]
         if verb == "import":
             own = [patch.object(bundleimport, "_helper", side_effect=helper),
                    patch.object(bundleimport.stores, "bundled_service", return_value=None),
@@ -166,6 +172,7 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
                 raised = e
             env = env_of(open(os.path.join(checkout, ".env")).read())
         users = os.path.join(data, "embabel", "assistant", "users")
+        said[:] = [out.getvalue()]
         worlds.clear()
         worlds.update(users=sorted(os.listdir(users)) if os.path.isdir(users) else None,
                       aside=sorted(n for n in os.listdir(os.path.dirname(users)) if n not in ("users", "admin")))
@@ -233,6 +240,13 @@ check(held == "half" and f"graph.sqlite.before-import-{STAMP}" in left and seen 
 check(env.get("GRAPH_TYPE") == "EMBABEL", f"a cut-short import rollback left .env on {env.get('GRAPH_TYPE')!r}")
 check(isinstance(raised, SetupError) and "back as it was" not in str(raised) and f"before-import-{STAMP}" in str(raised),
       f"a cut-short import rollback said: {raised!r}")
+
+# ...and when Ctrl-C lands as the marker comes off a copy that verified: the volume took the mark off, so the copy is
+# the bundle's and nothing is left to say what was in place. The rollback cannot put it back, and does not say it did.
+raised, left, seen, env, held = on_volume("import", env_text=SQLITE_ENV, original="original", interrupt_verified=True)
+check(isinstance(raised, KeyboardInterrupt) and "back as it was" not in said[0] and f"before-import-{STAMP}" in said[0],
+      f"an import interrupted as its verified copy was unmarked said: {said[0]!r}")
+check(f"graph.sqlite.before-import-{STAMP}" in left, f"an import interrupted as its copy was unmarked lost its graph: {left}")
 
 # A failed migration puts back what it set aside in /data/graph too: a journal or SQLite file that was there (the
 # graph a snapshot appliance runs on is its memory.journal, set aside as the target is readied).

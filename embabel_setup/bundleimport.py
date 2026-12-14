@@ -104,7 +104,7 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
     move = Move(mode, _target_store(), "bundle")
     prefix = _import_prefix(stamp)
     before = None
-    swapped = False
+    swapped = unmarking = False
     try:
         _prepare_store(move.target, stamp, was_neo4j)
         if move.target != "sqlite":
@@ -122,10 +122,11 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
         report = _follow(move)
         _check(report, manifest)
         if move.target == "sqlite":
+            unmarking = True
             _copy_verified()
     except (SetupError, KeyboardInterrupt) as failure:
         # Ctrl-C too, as graphmigrate: left where it stopped, .env would name a store holding part of the bundle.
-        back = _roll_back(mode, service, image, backups, stamp, move.target, swapped)
+        back = _roll_back(mode, service, image, backups, stamp, move.target, swapped, unmarking)
         left = "" if move.target == "sqlite" else storetables.after_rollback(image, move.target, prefix, before)
         said = ("this appliance is back as it was" if back else
                 "its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
@@ -202,10 +203,11 @@ def _check(report: dict, manifest: dict) -> None:
                          f"the import wrote {report.get('nodes')} and {report.get('relationships')}.")
 
 
-def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str, swapped: bool) -> bool:
+def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str, swapped: bool,
+               unmarking: bool) -> bool:
     """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were. On a
     server's store the worlds are touched only once [swapped] says _swap_worlds began: before that, the ones in place
-    are this appliance's own, and setting them aside would strand them."""
+    are this appliance's own, and setting them aside would strand them. [unmarking]: _copy_verified began."""
     print("  ! Rolling back.")
     failed, before = set_aside_suffix(FAILED_IMPORT, stamp), set_aside_suffix(BEFORE_IMPORT, stamp)
     # The old .env goes back however this ends (Docker gone, a second Ctrl-C), as graphmigrate's rollback. The graph
@@ -217,7 +219,7 @@ def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target:
             # The worlds and the graph in one script, the one a refused run prints: the marker records which worlds
             # were this appliance's, so a swap cut short half way is undone as far as it went, and the mark stays
             # until all of it is back.
-            back = _drop_copy()
+            back = _drop_copy(unmarking)
         else:
             undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
                               for d in WORLD_DIRS)

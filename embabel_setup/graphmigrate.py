@@ -314,11 +314,10 @@ def _in_data_volume(script: str, timeout: int = 300) -> subprocess.CompletedProc
                    "sh", "-c", script, timeout=timeout)
 
 
-def _set_aside(names: list[str], suffix: str, then: str = "") -> bool:
+def _set_aside(names: list[str], suffix: str) -> None:
     """Each of [names] on the engine's path moves to `<name>.<suffix>`: nothing anybody might want is
-    deleted to make room. [then] runs only once every one of them moved; whether all of it happened."""
-    run = _in_data_volume(f'mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {_moves(names, suffix)} {then or "true"}')
-    return run is not None and run.returncode == 0
+    deleted to make room."""
+    _in_data_volume(f'mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {_moves(names, suffix)} true')
 
 
 def _moves(names, suffix: str) -> str:
@@ -364,7 +363,6 @@ class _Recovery:
     """What putting back a marked copy takes: the script, and what the message names."""
     script: str
     failed: str
-    before: str | None
     originals: list[str]
     swapped: list[str]
     kept: list[str]
@@ -405,7 +403,7 @@ def _recovery(marker: list[str], graph: list[str], worlds: list[str]) -> _Recove
                  + f"true; }}; }} && cd {GRAPH_DIR} && " if worlds_too else "")
               + "".join(undo(f) for f in SQLITE_FILES) + f"rm {UNVERIFIED_COPY}; fi")
     kept = [f"{GRAPH_DIR}/{n}" for n in graph if before and n.endswith(f".{before}")] + [f"{WORLD_BASE}/{d}.{before}" for d in swapped]
-    return _Recovery(script, failed, before, originals, swapped, kept)
+    return _Recovery(script, failed, originals, swapped, kept)
 
 
 def refuse_unfinished_copy() -> None:
@@ -439,17 +437,20 @@ def refuse_unfinished_copy() -> None:
 
 def _copy_verified() -> None:
     """The marker taken away once the copy verified; until it is, the copy is not the graph."""
-    if not _set_aside([], "", then=f"rm -f {UNVERIFIED_COPY}"):
+    run = _in_data_volume(f"rm -f {GRAPH_DIR}/{UNVERIFIED_COPY}")
+    if run is None or run.returncode != 0:
         raise SetupError("The copy verified, but the data volume could not be written to record that.")
 
 
-def _drop_copy() -> bool:
+def _drop_copy(unmarking: bool = False) -> bool:
     """A rollback's: the recovery a refused run would print, run now — the copy set aside, what the run set aside put
     back, the worlds too after an import, and the marker removed last. Whether all of it happened. With no marker
-    nothing was moved: _mark_copy writes it before it moves anything."""
+    nothing was moved: _mark_copy writes it before it moves anything — unless [unmarking], a stop as _copy_verified
+    ran, which may have taken the marker off a verified copy before its run reported: then the copy is in place, what
+    the run set aside is still aside, and nothing records which is which."""
     look = _look()
     if not look:
-        return look is False
+        return look is False and not unmarking
     run = _in_data_volume(_recovery(*look).script)
     return run is not None and run.returncode == 0
 
