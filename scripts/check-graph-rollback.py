@@ -78,10 +78,10 @@ def probe(root, files=None):
 
 
 def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, blip=False,
-              env_text=NEO4J_ENV, original=None, volume=None):
+              env_text=NEO4J_ENV, original=None, volume=None, worlds_fail=False):
     """One `embabel import` or `graph migrate --to embabel` (from Neo4j) against a scratch data volume. [original] is a
     graph.sqlite already in /data/graph; [blip], Docker gone only for the first look at the volume; [volume], a scratch
-    data volume to leave behind for a second run. Returns (what was raised, the files left in /data/graph, what the
+    data volume to leave behind for a second run; [worlds_fail], the import rollback's worlds move failing. Returns (what was raised, the files left in /data/graph, what the
     probe read there, .env after, graph.sqlite's contents after)."""
     with tempfile.TemporaryDirectory() as checkout, \
             (contextlib.nullcontext(volume) if volume else tempfile.TemporaryDirectory()) as data:
@@ -94,7 +94,8 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
                 f.write(original)
         docker = {"up": not (prepare_fails or blip)}
         calls = {"stops": 0}
-        for where, held in (("embabel/assistant/users", "original"), ("staging/data/users", "bundle")):
+        for where, held in (("embabel/assistant/users", "original"), ("staging/data/users", "bundle"),
+                            ("embabel/assistant/admin/themes", "original"), ("staging/data/admin/themes", "bundle")):
             os.makedirs(os.path.join(data, where))
             open(os.path.join(data, where, held), "w").close()
 
@@ -105,7 +106,7 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
             return run_in(data)(["sh", "-c", script])
 
         def helper(_image, script, **_kwargs):
-            if not docker["up"]:
+            if not docker["up"] or (worlds_fail and "failed-import" in script):
                 return subprocess.CompletedProcess([], 125, b"", b"Cannot connect to the Docker daemon")
             done = run_in(data)(["sh", "-c", script])
             return subprocess.CompletedProcess([], done.returncode, done.stdout.encode(), done.stderr.encode())
@@ -160,7 +161,7 @@ def on_volume(verb, *, fail=None, docker_dies=False, interrupt_rollback=False, p
         users = os.path.join(data, "embabel", "assistant", "users")
         worlds.clear()
         worlds.update(users=sorted(os.listdir(users)) if os.path.isdir(users) else None,
-                      aside=sorted(n for n in os.listdir(os.path.dirname(users)) if n != "users"))
+                      aside=sorted(n for n in os.listdir(os.path.dirname(users)) if n not in ("users", "admin")))
         seen = probe(data)
         left = sorted(os.listdir(graph)) if os.path.isdir(graph) else []
         sqlite = os.path.join(graph, "graph.sqlite")
@@ -275,8 +276,9 @@ def tree(root):
     return sorted(os.path.relpath(os.path.join(d, n), root) for d, dirs, files in os.walk(root) for n in dirs + files)
 
 
-def again(verb, data, env_text):
-    """[verb] run again on [data], after a first run's rollback was cut short. Returns (what it raised, what it asked
+def again(verb, data, env_text, docker_up=True, instance=None):
+    """[verb] run again on [data], after a first run's rollback was cut short; [docker_up] False, Docker not answering
+    the look at the volume; [instance], a named one. Returns (what it raised, what it asked
     Docker or compose to do, whether the volume changed)."""
     asked = []
     record = lambda *argv, **_k: asked.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E731
@@ -286,7 +288,8 @@ def again(verb, data, env_text):
             f.write(env_text)
         for p in (patch.object(settings, "APPLIANCE_DIR", checkout),
                   patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "GRAPH_TYPE"}, clear=True),
-                  patch.object(graphmigrate, "_in_data_volume", side_effect=lambda script, **_k: run_in(data)(["sh", "-c", script])),
+                  patch.object(graphmigrate, "_in_data_volume",
+                               side_effect=lambda script, **_k: run_in(data)(["sh", "-c", script]) if docker_up else None),
                   patch.object(graphmigrate, "_compose", side_effect=record), patch.object(graphmigrate, "_docker", side_effect=record),
                   patch.object(bundleimport, "_compose", side_effect=record), patch.object(bundleimport, "_helper", side_effect=record),
                   patch.object(bundleimport, "_unpack", side_effect=record), patch.object(bundleimport, "_bundle_tool", side_effect=record),
@@ -294,7 +297,7 @@ def again(verb, data, env_text):
                   patch.object(bundleimport, "read_manifest", return_value={"format": bundleimport.FORMAT}),
                   patch.object(bundleimport, "mode_image", return_value="image"), contextlib.redirect_stdout(io.StringIO())):
             stack.enter_context(p)
-        settings.use_instance(settings.DEFAULT_INSTANCE)
+        settings.use_instance(instance or settings.DEFAULT_INSTANCE)
         try:
             if verb == "import":
                 bundleimport.import_bundle("bundle.tar.zst", "worlds")
@@ -303,12 +306,14 @@ def again(verb, data, env_text):
             raised = None
         except Exception as e:  # past the refusal, the patches above are no Docker to run on
             raised = e
+        finally:
+            settings.use_instance(settings.DEFAULT_INSTANCE)
     return raised, asked, tree(data) != before
 
 
 def recover(data, refusal):
     """The data-volume command the refusal gives, run against [data]."""
-    script = re.search(r"sh -c '([^']*)'", str(refusal))
+    script = re.search(r'sh -c "([^"]*)"', str(refusal))
     if script:
         run_in(data)(["sh", "-c", script.group(1)])
     return script is not None
@@ -334,24 +339,71 @@ for verb, env_text, original in (("import", SQLITE_ENV, "original"), ("migrate",
               f"{verb}'s recovery left {sorted(graph)}, graph.sqlite {held!r}")
         if verb == "import":
             users = os.path.join(data, "embabel", "assistant", "users")
-            check(os.listdir(users) == ["original"], f"the import's recovery did not put the worlds back: {os.listdir(users)}")
+            themes = os.path.join(data, "embabel", "assistant", "admin", "themes")
+            check(os.listdir(users) == ["original"] and os.listdir(themes) == ["original"],
+                  f"the import's recovery did not put the worlds and shared setup back: {os.listdir(users)} {os.listdir(themes)}")
+        # Run twice, the recovery changes nothing more: the graph it put back is not set aside again, nor the half
+        # copy it set aside written over.
+        recover(data, raised)
+        held = open(sqlite).read() if os.path.exists(sqlite) else None
+        aside = [n for n in os.listdir(os.path.join(data, "graph")) if n.startswith(f"graph.sqlite.failed-{verb}-")]
+        check(held == original and len(aside) == 1 and open(os.path.join(data, "graph", aside[0])).read() == "half",
+              f"{verb}'s recovery run twice left graph.sqlite {held!r}, {sorted(os.listdir(os.path.join(data, 'graph')))}")
+        if verb == "import":
+            check(os.listdir(users) == ["original"], f"the import's recovery run twice moved the worlds: {os.listdir(users)}")
         raised, asked, moved = again(verb, data, env_text)
         check(not (isinstance(raised, SetupError) and MARKER in str(raised)),
               f"{verb} was still refused after the recovery: {raised!r}")
 
-# A marker that names no run: the oldest set-aside graph is the one that was there before any of them.
-with tempfile.TemporaryDirectory() as data:
+
+def marked(data, files):
     os.makedirs(os.path.join(data, "graph"))
-    for name, held in (("graph.sqlite", "half"), (MARKER, ""), ("graph.sqlite.before-import-20261201-000000", "original"),
-                       ("graph.sqlite.before-import-20261210-000000", "half")):
+    for name, held in files:
         with open(os.path.join(data, "graph", name), "w") as f:
             f.write(held)
-    raised, asked, moved = again("migrate", data, SQLITE_ENV)
-    check(isinstance(raised, SetupError) and "before-import-20261201-000000" in str(raised) and not asked and not moved,
-          f"a refusal on an unnamed marker did not name the oldest set-aside graph: {raised!r}")
-    recover(data, raised)
-    with open(os.path.join(data, "graph", "graph.sqlite")) as f:
-        check(f.read() == "original", "the recovery from an unnamed marker did not put the oldest graph back")
+
+
+# A marker that names no run (emptied, garbled, edited by hand): runs after the unfinished one are refused, so the
+# newest graph set aside is the one it moved; an older one is what an earlier, verified import left behind.
+for content in ("", "garbled\ngraph.sqlite.before-migrate-20991231-000000\n"):
+    with tempfile.TemporaryDirectory() as data:
+        marked(data, (("graph.sqlite", "half"), (MARKER, content), ("graph.sqlite.before-import-20261201-000000", "months old"),
+                      ("graph.sqlite.before-import-20261210-000000", "original")))
+        raised, asked, moved = again("migrate", data, SQLITE_ENV)
+        check(isinstance(raised, SetupError) and "before-import-20261210-000000" in str(raised) and not asked and not moved,
+              f"a refusal on the marker {content!r} did not name the newest set-aside graph: {raised!r}")
+        recover(data, raised)
+        with open(os.path.join(data, "graph", "graph.sqlite")) as f:
+            held = f.read()
+        check(held == "original" and MARKER not in os.listdir(os.path.join(data, "graph")),
+              f"the recovery from the marker {content!r} put back {held!r}")
+
+# Docker not answering the look for a marker: refused, not taken for a volume with none.
+with tempfile.TemporaryDirectory() as data:
+    marked(data, (("graph.sqlite", "half"), (MARKER, f"before-import-{STAMP}"), (f"graph.sqlite.before-import-{STAMP}", "original")))
+    for verb in ("import", "migrate"):
+        raised, asked, moved = again(verb, data, SQLITE_ENV, docker_up=False)
+        check(isinstance(raised, SetupError) and "Nothing was changed" in str(raised) and not asked and not moved,
+              f"{verb} went on when Docker did not answer the look for a marker: {raised!r}, did {asked}")
+
+# The printed recovery: for a named instance, on its own volume; and one command line that bash, zsh, PowerShell and
+# cmd all hand to docker whole — double quotes outside, none inside, nothing any of them expands.
+with tempfile.TemporaryDirectory() as data:
+    marked(data, (("graph.sqlite", "half"), (MARKER, f"before-import-{STAMP}"), (f"graph.sqlite.before-import-{STAMP}", "original")))
+    raised, _asked, _moved = again("import", data, SQLITE_ENV, instance="work")
+    line = next((ln.strip() for ln in str(raised).splitlines() if ln.strip().startswith("docker run")), "")
+    check("-v embabel-work_embabel_assistant_data:/data " in line and "--instance work down" in str(raised),
+          f"a named instance's refusal printed: {raised!r}")
+    script = re.fullmatch(r'docker run --rm -v \S+ \S+ sh -c "([^"]*)"', line)
+    check(script is not None and not re.search(r"['$`\\%]", script.group(1)),
+          f"the printed recovery does not survive every shell: {line!r}")
+
+# The import's rollback cannot move the worlds back: the half copy stays marked, so the next run is refused and
+# says how to put the worlds back, rather than taking the bundle's worlds for this appliance's.
+raised, left, seen, env, held = on_volume("import", fail="The import did not verify", env_text=SQLITE_ENV,
+                                          original="original", worlds_fail=True)
+check(MARKER in left and seen is False and "back as it was" not in str(raised),
+      f"an import rollback that could not move the worlds back took the mark off: {left}, {raised!r}")
 
 # ── the probe: a marked directory, and what this CLI set aside, are not stores ──
 with tempfile.TemporaryDirectory() as data:

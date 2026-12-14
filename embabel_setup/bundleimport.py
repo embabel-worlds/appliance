@@ -213,10 +213,12 @@ def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target:
     # unverified until it is set aside and that graph is back.
     try:
         _compose(mode, "stop", service, capture=True)
-        graph = _drop_copy(failed, restore=before) if target == "sqlite" else True
         undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
                           for d in WORLD_DIRS)
         worlds = not swapped or _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
+        # The worlds first, and the mark kept while they are not back: it is what makes the next run refuse and say
+        # how to put them back, where it would set the bundle's aside as this appliance's.
+        graph = worlds and (_drop_copy(failed, restore=before) if target == "sqlite" else True)
     finally:
         _put_back(backups)
     _compose(mode, "up", "-d", capture=True)

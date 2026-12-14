@@ -861,12 +861,14 @@ the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<
 
 While the mark is there, `embabel graph migrate` and `embabel import` refuse before they stop or
 move anything: a second run would set the half copy aside as if it were the appliance's graph and,
-failing too, put it back as one. The refusal names the files the unfinished run set aside
-(`*.before-migrate-<time>` or `*.before-import-<time>`, the worlds' too after an import) and prints
-the three steps that recover: `embabel down`; one `docker run … sh -c '…'` against the data volume
-that sets the half copy aside as `*.failed-<verb>-<time>`, puts those files back (when the run set
-none aside, the appliance's graph is in the store `.env` names) and removes the mark; `embabel up`.
-Then run the verb again.
+failing too, put it back as one. They refuse too when Docker does not answer the look for the mark.
+The refusal names the files the unfinished run set aside (`*.before-migrate-<time>` or
+`*.before-import-<time>`, the worlds' too after an import) and prints the three steps that recover:
+`embabel down`; one `docker run … sh -c "…"` against the data volume that sets the half copy aside
+as `*.failed-<verb>-<time>`, puts those files back (when the run set none aside, the appliance's
+graph is in the store `.env` names) and removes the mark; `embabel up`. The command only moves
+files, the same line works in PowerShell, and a second run of it changes nothing. Then run the verb
+again.
 
 **The bundled servers.** Without `--url`, the target is a server the appliance runs itself:
 `graph-postgres` (Postgres 17) or `graph-oracle` (Oracle Database 23ai Free, a several-GB image
