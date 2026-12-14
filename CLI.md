@@ -847,10 +847,29 @@ Progress prints as it goes. The report is kept on the data volume at
 `/data/graph/neo4j-import.json` or `/data/graph/store-import.json`. When the report is verified,
 and from Neo4j the counts also match the ones the verb took before it began, the app restarts
 without the import and the source server stops cleanly, its volume kept. Anything else (a
-difference, a target that already holds a graph, a server too old to import, an app that stops)
-puts both files back, removes or sets aside what the attempt made, and starts the appliance on
-the store it had. In a server it did not create, the tables it wrote are dropped when their prefix
-held nothing before the attempt; a prefix that held a graph is never touched.
+difference, a target that already holds a graph, a server too old to import, an app that stops,
+Ctrl-C) puts both files back, removes or sets aside what the attempt made, and starts the appliance
+on the store it had. In a server it did not create, the tables it wrote are dropped when their
+prefix held nothing before the attempt; a prefix that held a graph is never touched.
+
+A copy into the SQLite file is marked unverified (`/data/graph/migrate-unverified`) before
+anything in `/data/graph` is set aside — the mark records what was in place, so whatever is there
+later and was not then is the attempt's — and the mark comes off only once the copy verified, or
+once a rollback has set the copy aside and put back what it moved. If the rollback is cut short (Docker stops, a second Ctrl-C), the
+half copy stays marked, and the CLI never takes it, or a file it set aside, for the appliance's
+graph. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
+the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<time>`.
+
+While the mark is there, `embabel graph migrate` and `embabel import` refuse before they stop or
+move anything: a second run would set the half copy aside as if it were the appliance's graph and,
+failing too, put it back as one. They refuse too when Docker does not answer the look for the mark.
+The refusal names the graph files the unfinished run set aside (`*.before-migrate-<time>` or
+`*.before-import-<time>`, the worlds' too after an import) and prints the three steps that recover:
+`embabel down`; one `docker run … sh -c "…"` against the data volume that sets the half copy aside
+as `*.failed-<verb>-<time>`, puts those files back (when the run set none aside, the appliance's
+graph is in the store `.env` names) and removes the mark; `embabel up`. Past the mark, the command only
+moves files, the same line works in PowerShell, and it can be run again: cut short, it carries on where it
+stopped, and once finished it changes nothing. Then run the verb again.
 
 **The bundled servers.** Without `--url`, the target is a server the appliance runs itself:
 `graph-postgres` (Postgres 17) or `graph-oracle` (Oracle Database 23ai Free, a several-GB image
@@ -946,18 +965,23 @@ manifest's checksums (a damaged or altered file is refused here, before anything
 what it holds, and asks. Then:
 
 1. The app stops. `.env` and `secrets.env` are kept beside the new ones.
-2. The graph store is readied, empty: the SQLite file is set aside; on Postgres or Oracle the import
-   writes under a new table prefix, so the tables already there are untouched; a Neo4j appliance
-   moves onto the engine's SQLite file (its Neo4j volume is kept, and `GRAPH_TYPE=NEO4J` goes back).
+2. The graph store is readied, empty: the SQLite file is set aside as `*.before-import-<time>`; on
+   Postgres or Oracle the import writes under a new table prefix, so the tables already there are
+   untouched; a Neo4j appliance moves onto the engine's SQLite file (its Neo4j volume is kept, and `GRAPH_TYPE=NEO4J` goes back).
 3. The worlds, chat attachments and shared setup are set aside as `*.before-import-<time>`, and the
    bundle's put in their place. They travel together because each world is stamped with the graph
    it was made with, and the server will not start on a world from another graph.
 4. The app starts once with the server's store import switched on — the same copy `embabel graph
    migrate` uses — writes the bundle's graph into the store and compares every value with it.
 5. When the report is verified and its counts are the manifest's, the app restarts normally.
-   Anything else puts every file back and starts the appliance as it was. On Postgres or Oracle the
-   tables the attempt wrote under its new prefix are dropped (only when that prefix held nothing
-   before it); if the drop cannot be made, the message names the prefix to drop by hand.
+   Anything else, Ctrl-C included, puts every file back, the SQLite file set aside in step 2
+   included, and starts the appliance as it was; the failed copy is kept as `*.failed-import-<time>`.
+   On Postgres or Oracle the tables the attempt wrote under its new prefix are dropped (only when
+   that prefix held nothing before it); if the drop cannot be made, the message names the prefix to
+   drop by hand. A SQLite copy is marked unverified, as a migration's is, until it verifies or is
+   set aside; while a cut-short one is still marked, the import refuses to start and says how to
+   recover (see `embabel graph migrate`). A Ctrl-C just as a verified copy is unmarked can leave the
+   bundle in place; the message then says so, and this appliance's files stay as `*.before-import-<time>`.
 
 This appliance's settings, keys and credentials are kept. A bundle carries no passwords, so the
 imported users have none here: `--login ann` sets one for `ann` (asked for, or read from

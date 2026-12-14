@@ -21,7 +21,6 @@ import datetime
 import getpass
 import json
 import os
-import shutil
 import subprocess
 import tarfile
 
@@ -30,8 +29,11 @@ from . import storetables
 from .bundle import FORMAT, SHARED_SETUP, STAGING, WORLD_BASE, BundleError, decompressor, _bundle_tool, _helper, _helper_argv
 from .core import MODE_SERVICE, SetupError
 from .dockerlib import _compose, _docker, service_container
-from .graphmigrate import SQLITE_FILES, STORE_REPORT, STORE_VARS, Move, _follow, _keep, _set_aside
-from .settings import embabel_command, GRAPH_TYPE_VAR, env_file_value, env_path, graph_engine, set_env_var
+from .graphmigrate import (
+    BEFORE_IMPORT, FAILED_IMPORT, SQLITE_FILES, STORE_REPORT, STORE_VARS, Move, _copy_verified, _drop_copy, _follow,
+    _keep, _mark_copy, _put_back, _set_aside, refuse_unfinished_copy, set_aside_suffix,
+)
+from .settings import embabel_command, GRAPH_TYPE_VAR, env_file_value, graph_engine, set_env_var
 from .versions import mode_image
 
 # Replaced whole by an import: the worlds and their attachments, and what every world shares (bundle.SHARED_SETUP).
@@ -60,6 +62,7 @@ def import_bundle(path: str, mode: str, login: str | None = None, confirm=None) 
     """Take the bundle at [path] into this appliance; returns the server's verified report, with what else was done."""
     manifest = read_manifest(path)
     check_compatible(manifest)
+    refuse_unfinished_copy()
     if confirm and not confirm(manifest):
         raise BundleError("Nothing was changed.")
     image = mode_image(mode)
@@ -101,10 +104,12 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
     move = Move(mode, _target_store(), "bundle")
     prefix = _import_prefix(stamp)
     before = None
+    swapped = unmarking = False
     try:
         _prepare_store(move.target, stamp, was_neo4j)
         if move.target != "sqlite":
             before = storetables.tables_under(image, move.target, prefix)
+        swapped = True
         _swap_worlds(image, staging, stamp)
         os.environ.update(dict(zip(STORE_VARS, ("sqlite", f"{staging}/graph/graph.sqlite"))))
         try:
@@ -116,10 +121,21 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
                 os.environ.pop(var, None)
         report = _follow(move)
         _check(report, manifest)
-    except SetupError as failure:
-        _roll_back(mode, service, image, backups, stamp, move.target)
+        if move.target == "sqlite":
+            unmarking = True
+            _copy_verified()
+    except (SetupError, KeyboardInterrupt) as failure:
+        # Ctrl-C too, as graphmigrate: left where it stopped, .env would name a store holding part of the bundle.
+        back = _roll_back(mode, service, image, backups, stamp, move.target, swapped, unmarking)
         left = "" if move.target == "sqlite" else storetables.after_rollback(image, move.target, prefix, before)
-        raise BundleError(f"{failure}\n  Nothing was kept: this appliance is back as it was.{left}") from failure
+        # Not back: Docker went, or the stop landed as a verified copy was unmarked, so the bundle may be in place.
+        said = ("Nothing was kept: this appliance is back as it was" if back else
+                "Its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
+                f"as *.{set_aside_suffix(BEFORE_IMPORT, stamp)}, to move back")
+        if isinstance(failure, KeyboardInterrupt):
+            print(f"  Interrupted. {said}.{left}")
+            raise
+        raise BundleError(f"{failure}\n  {said}.{left}") from failure
     # the credential is written while the app is down, so the server reads it at its next start
     _compose(mode, "stop", service, capture=True)
     report["login"] = login()
@@ -127,7 +143,7 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
     _compose(mode, "up", "-d", service, capture=True)
     if was_neo4j:
         _stop_neo4j()
-    report["setAside"] = f"*.before-import-{stamp}"
+    report["setAside"] = f"*.{set_aside_suffix(BEFORE_IMPORT, stamp)}"
     return report
 
 
@@ -146,7 +162,10 @@ def _target_store() -> str:
 def _prepare_store(target: str, stamp: str, was_neo4j: bool) -> None:
     """An empty store for the bundle: SQLite's files set aside; a server store given a table prefix of its own,
     so the tables it held stay where they are; a Neo4j or snapshot appliance moved onto the engine's SQLite."""
-    _set_aside([STORE_REPORT, *(SQLITE_FILES if target == "sqlite" else ())], f"before-import-{stamp}")
+    if target == "sqlite":
+        _mark_copy([STORE_REPORT, *SQLITE_FILES], set_aside_suffix(BEFORE_IMPORT, stamp), worlds=True)
+    else:
+        _set_aside([STORE_REPORT], set_aside_suffix(BEFORE_IMPORT, stamp))
     if was_neo4j:
         set_env_var(GRAPH_TYPE_VAR, "EMBABEL", ("# Written by `embabel import`; GRAPH_TYPE=NEO4J goes back to the graph that was here.",))
     if target == "sqlite":
@@ -167,8 +186,9 @@ def _import_prefix(stamp: str) -> str:
 def _swap_worlds(image: str, staging: str, stamp: str) -> None:
     """This appliance's worlds set aside, the bundle's put in their place: a world stamped by another graph would stop
     the server, so the two never mix."""
+    before = set_aside_suffix(BEFORE_IMPORT, stamp)
     moves = " && ".join(
-        f"{{ [ ! -e {d} ] || mv {d} {d}.before-import-{stamp}; }} && {{ [ ! -e {staging}/data/{d} ] || mv {staging}/data/{d} {d}; }}"
+        f"{{ [ ! -e {d} ] || mv {d} {d}.{before}; }} && {{ [ ! -e {staging}/data/{d} ] || mv {staging}/data/{d} {d}; }}"
         for d in WORLD_DIRS)
     run = _helper(image, f"cd {WORLD_BASE} && {moves}")
     if run.returncode != 0:
@@ -184,18 +204,31 @@ def _check(report: dict, manifest: dict) -> None:
                          f"the import wrote {report.get('nodes')} and {report.get('relationships')}.")
 
 
-def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str) -> None:
+def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str, swapped: bool,
+               unmarking: bool) -> bool:
+    """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were. On a
+    server's store the worlds are touched only once [swapped] says _swap_worlds began: before that, the ones in place
+    are this appliance's own, and setting them aside would strand them. [unmarking]: _copy_verified began."""
     print("  ! Rolling back.")
-    _compose(mode, "stop", service, capture=True)
-    if target == "sqlite":
-        _set_aside(list(SQLITE_FILES), f"failed-import-{stamp}")
-    undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.failed-import-{stamp}; }} ; {{ [ ! -e {d}.before-import-{stamp} ] || mv {d}.before-import-{stamp} {d}; }}"
-                      for d in WORLD_DIRS)
-    _helper(image, f"cd {WORLD_BASE} && {undo}")
-    shutil.copyfile(backups[0], env_path())
-    if backups[1]:
-        shutil.copyfile(backups[1], stores.secrets_path())
+    failed, before = set_aside_suffix(FAILED_IMPORT, stamp), set_aside_suffix(BEFORE_IMPORT, stamp)
+    # The old .env goes back however this ends (Docker gone, a second Ctrl-C), as graphmigrate's rollback. The graph
+    # this appliance had goes back too, from where _prepare_store set it aside; the half bundle stays marked
+    # unverified until it is set aside and that graph is back.
+    try:
+        _compose(mode, "stop", service, capture=True)
+        if target == "sqlite":
+            # The worlds and the graph in one script, the one a refused run prints: the marker records which worlds
+            # were this appliance's, so a swap cut short half way is undone as far as it went, and the mark stays
+            # until all of it is back.
+            back = _drop_copy(unmarking)
+        else:
+            undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
+                              for d in WORLD_DIRS)
+            back = not swapped or _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
+    finally:
+        _put_back(backups)
     _compose(mode, "up", "-d", capture=True)
+    return back
 
 
 def _ask_password(user: str) -> str:
