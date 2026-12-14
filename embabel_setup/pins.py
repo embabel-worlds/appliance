@@ -149,7 +149,16 @@ def _embabel_store_on_disk() -> str | bool | None:
                   "sh", "-c", f"ls -a {os.path.dirname(EMBABEL_JOURNAL)} 2>/dev/null; true", timeout=120)
     if run is None or run.returncode != 0:
         return None
+    # Late, as above: graphmigrate imports backup.
+    from .graphmigrate import UNVERIFIED_COPY, is_set_aside
     found = set(run.stdout.split())
+    # A copy `graph migrate` or `embabel import` has not verified is no graph, whatever it holds: its rollback was cut
+    # short, and pinning EMBABEL over it hands somebody half of one.
+    if UNVERIFIED_COPY in found:
+        return False
+    # Nor is what this CLI set aside (memory.journal.failed-import-<time>, …): a failed move or import leaves that
+    # beside a graph that is somewhere else.
+    found = {name for name in found if not is_set_aside(name)}
     if os.path.basename(EMBABEL_SQLITE) in found:
         return "sqlite"
     if any(name.startswith(os.path.basename(EMBABEL_JOURNAL)) for name in found):
