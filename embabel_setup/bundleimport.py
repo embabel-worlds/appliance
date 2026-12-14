@@ -161,7 +161,7 @@ def _prepare_store(target: str, stamp: str, was_neo4j: bool) -> None:
     """An empty store for the bundle: SQLite's files set aside; a server store given a table prefix of its own,
     so the tables it held stay where they are; a Neo4j or snapshot appliance moved onto the engine's SQLite."""
     if target == "sqlite":
-        _mark_copy([STORE_REPORT, *SQLITE_FILES], set_aside_suffix(BEFORE_IMPORT, stamp))
+        _mark_copy([STORE_REPORT, *SQLITE_FILES], set_aside_suffix(BEFORE_IMPORT, stamp), worlds=True)
     else:
         _set_aside([STORE_REPORT], set_aside_suffix(BEFORE_IMPORT, stamp))
     if was_neo4j:
@@ -203,9 +203,9 @@ def _check(report: dict, manifest: dict) -> None:
 
 
 def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str, swapped: bool) -> bool:
-    """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were. The
-    worlds are touched only once [swapped] says _swap_worlds began: before that, the ones in place are this
-    appliance's own, and setting them aside would strand them."""
+    """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were. On a
+    server's store the worlds are touched only once [swapped] says _swap_worlds began: before that, the ones in place
+    are this appliance's own, and setting them aside would strand them."""
     print("  ! Rolling back.")
     failed, before = set_aside_suffix(FAILED_IMPORT, stamp), set_aside_suffix(BEFORE_IMPORT, stamp)
     # The old .env goes back however this ends (Docker gone, a second Ctrl-C), as graphmigrate's rollback. The graph
@@ -213,16 +213,19 @@ def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target:
     # unverified until it is set aside and that graph is back.
     try:
         _compose(mode, "stop", service, capture=True)
-        undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
-                          for d in WORLD_DIRS)
-        worlds = not swapped or _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
-        # The worlds first, and the mark kept while they are not back: it is what makes the next run refuse and say
-        # how to put them back, where it would set the bundle's aside as this appliance's.
-        graph = worlds and (_drop_copy(failed, restore=before) if target == "sqlite" else True)
+        if target == "sqlite":
+            # The worlds and the graph in one script, the one a refused run prints: the marker records which worlds
+            # were this appliance's, so a swap cut short half way is undone as far as it went, and the mark stays
+            # until all of it is back.
+            back = _drop_copy()
+        else:
+            undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
+                              for d in WORLD_DIRS)
+            back = not swapped or _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
     finally:
         _put_back(backups)
     _compose(mode, "up", "-d", capture=True)
-    return graph and worlds
+    return back
 
 
 def _ask_password(user: str) -> str:

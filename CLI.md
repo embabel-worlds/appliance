@@ -852,9 +852,10 @@ Ctrl-C) puts both files back, removes or sets aside what the attempt made, and s
 on the store it had. In a server it did not create, the tables it wrote are dropped when their
 prefix held nothing before the attempt; a prefix that held a graph is never touched.
 
-A copy into the SQLite file is marked unverified (`/data/graph/migrate-unverified`) before the
-import boot can write to it, and the mark comes off only once the copy verified, or once a
-rollback has set the copy aside. If the rollback is cut short (Docker stops, a second Ctrl-C), the
+A copy into the SQLite file is marked unverified (`/data/graph/migrate-unverified`) before
+anything in `/data/graph` is set aside — the mark records what was in place, so whatever is there
+later and was not then is the attempt's — and the mark comes off only once the copy verified, or
+once a rollback has set the copy aside and put back what it moved. If the rollback is cut short (Docker stops, a second Ctrl-C), the
 half copy stays marked, and the CLI never takes it, or a file it set aside, for the appliance's
 graph. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
 the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<time>`.
@@ -867,8 +868,8 @@ The refusal names the files the unfinished run set aside (`*.before-migrate-<tim
 `embabel down`; one `docker run … sh -c "…"` against the data volume that sets the half copy aside
 as `*.failed-<verb>-<time>`, puts those files back (when the run set none aside, the appliance's
 graph is in the store `.env` names) and removes the mark; `embabel up`. The command only moves
-files, the same line works in PowerShell, and a second run of it changes nothing. Then run the verb
-again.
+files, the same line works in PowerShell, and it can be run again: cut short, it carries on where it
+stopped, and once finished it changes nothing. Then run the verb again.
 
 **The bundled servers.** Without `--url`, the target is a server the appliance runs itself:
 `graph-postgres` (Postgres 17) or `graph-oracle` (Oracle Database 23ai Free, a several-GB image

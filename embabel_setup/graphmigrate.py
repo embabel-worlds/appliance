@@ -24,10 +24,12 @@ on the store it had.
 
 A SQLITE COPY IS MARKED UNVERIFIED. The import boot writes /data/graph/graph.sqlite long before it
 verifies, and a rollback can be cut short (Docker gone, a second Ctrl-C) before it sets that copy aside.
-So [UNVERIFIED_COPY] goes into /data/graph before the boot can write a byte there, and comes out only
-once the copy verified, or once a rollback has set the copy aside: while it is there, the store probe
-(pins._embabel_store_on_disk) reads the directory as holding no graph, and both verbs refuse to start
-(refuse_unfinished_copy). `embabel import` shares this.
+So [UNVERIFIED_COPY] goes into /data/graph before anything there is set aside, naming the run and what
+was in place, and comes out only once the copy verified, or once a rollback has put back what the run
+moved: while it is there, the store probe (pins._embabel_store_on_disk) reads the directory as holding
+no graph, and both verbs refuse to start (refuse_unfinished_copy). `embabel import` shares this, and
+records its worlds in the marker too. The rollback and the recovery a refusal prints are one script
+(_recovery), every step of it skipped once done, so wherever Docker stops it, it can be run again.
 """
 
 from __future__ import annotations
@@ -163,7 +165,7 @@ def migrate(move: Move) -> dict:
     except (SetupError, KeyboardInterrupt) as failure:
         # Ctrl-C too: left where it stopped, .env would name a target holding part of a graph, and the next
         # start would open it and write there while the rest stayed in the source.
-        left = _roll_back(move, backups, stamp, created, tables)
+        left = _roll_back(move, backups, created, tables)
         if isinstance(failure, KeyboardInterrupt):
             print(f"  Interrupted; the appliance is back on {move.source}, its graph never changed.{left}")
             raise
@@ -255,7 +257,7 @@ def _target_tables(move: Move, created: bool) -> _TargetTables | None:
     return _TargetTables(image, prefix, storetables.tables_under(image, move.target, prefix))
 
 
-def _roll_back(move: Move, backups: tuple[str, str | None], stamp: str, created: bool, tables: _TargetTables | None) -> str:
+def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, tables: _TargetTables | None) -> str:
     """Back on the source store; returns what to say about the tables the attempt wrote into a server it kept."""
     print(f"  {warn('!')} Rolling back to {move.source}.")
     left = ""
@@ -265,7 +267,7 @@ def _roll_back(move: Move, backups: tuple[str, str | None], stamp: str, created:
         _compose(move.mode, "stop", move.service, capture=True)
         if move.target == "sqlite":
             # what _prepare_target set aside goes back: a snapshot appliance's own journal is among it
-            _drop_copy(set_aside_suffix(FAILED_MIGRATE, stamp), restore=set_aside_suffix(BEFORE_MIGRATE, stamp))
+            _drop_copy()
         elif created:
             stores.remove_bundled(move.target)
         else:
@@ -321,17 +323,89 @@ def _set_aside(names: list[str], suffix: str, then: str = "") -> bool:
 
 def _moves(names, suffix: str) -> str:
     """The shell that moves each of [names] that is there to `<name>.<suffix>`, each step `&&`-chained to the next."""
-    # Unquoted: every name is this module's or bundleimport's own, and refuse_unfinished_copy prints this inside
-    # double quotes, where any quote in it would end the argument in one shell or another.
+    # Unquoted: every name is this module's or bundleimport's own.
     return " ".join(f'{{ [ ! -e {f} ] || mv {f} {f}.{suffix}; }} &&' for f in names)
 
 
-def _mark_copy(names: list[str], suffix: str) -> None:
-    """[names] set aside and /data/graph marked unverified, before an import boot can write a byte there: a copy nobody
-    verified never reads as a graph (pins), whatever stops the rollback that would set it aside."""
-    # The marker names the run, so a later one refused on it can say what to put back (refuse_unfinished_copy).
-    if not _set_aside(names, suffix, then=f"echo {suffix} > {UNVERIFIED_COPY}"):
+def _mark_copy(names: list[str], suffix: str, worlds: bool = False) -> None:
+    """/data/graph marked unverified, then [names] set aside, before an import boot can write a byte there: a copy
+    nobody verified never reads as a graph (pins), whatever stops the rollback that would set it aside."""
+    from .bundle import WORLD_BASE  # late: bundle imports this module
+    from .bundleimport import WORLD_DIRS
+    # The marker names the run and what was in place before it, the worlds too for an import ([worlds]): whatever
+    # is in place later and was not then is the run's, to set aside (_recovery). It is whole before anything moves
+    # (written aside, then renamed), so a stop at any point leaves either no marker and nothing moved, or a marker
+    # that tells this appliance's files from the run's.
+    held = "".join(f"[ ! -e {f} ] || echo {f}; " for f in SQLITE_FILES) + "".join(
+        f"[ ! -e {WORLD_BASE}/{d} ] || echo {d}; " for d in (WORLD_DIRS if worlds else ()))
+    run = _in_data_volume(f"mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {{ echo {suffix}; {held}}} > {UNVERIFIED_COPY}.tmp && "
+                          f"mv {UNVERIFIED_COPY}.tmp {UNVERIFIED_COPY} && {_moves(names, suffix)} true")
+    if run is None or run.returncode != 0:
         raise SetupError("The data volume could not be prepared for the copy — is Docker running?")
+
+
+def _look() -> tuple[list[str], list[str], list[str]] | None | bool:
+    """What a marked copy left: the marker's lines, /data/graph's names, and the worlds' (two deep: the shared setup
+    is admin/<name>). False with no marker; None when Docker did not answer."""
+    from .bundle import WORLD_BASE  # late: bundle imports this module
+    run = _in_data_volume(f"cd {GRAPH_DIR} 2>/dev/null && [ -e {UNVERIFIED_COPY} ] || exit 0; "
+                          f"cat {UNVERIFIED_COPY}; echo; echo /; ls -a; echo /; "
+                          f"cd {WORLD_BASE} 2>/dev/null && find . -maxdepth 2; true")
+    if run is None or run.returncode != 0:
+        return None
+    if not run.stdout.strip():
+        return False
+    marker, graph, worlds = (("\n" + run.stdout).split("\n/\n") + ["", ""])[:3]
+    return marker.split(), graph.split(), [w.removeprefix("./") for w in worlds.split()]
+
+
+@dataclass
+class _Recovery:
+    """What putting back a marked copy takes: the script, and what the message names."""
+    script: str
+    failed: str
+    before: str | None
+    originals: list[str]
+    swapped: list[str]
+    kept: list[str]
+
+
+def _recovery(marker: list[str], graph: list[str], worlds: list[str]) -> _Recovery:
+    """The script that puts back what the marked run set aside and sets its half copy aside, from what _look read.
+    Each step moves one thing and is skipped once done, and the marker goes last, so a run cut short and run again,
+    as printed or as a later refusal prints it, ends the same; with the marker gone it does nothing."""
+    from .bundle import WORLD_BASE  # late: bundle imports this module
+    from .bundleimport import WORLD_DIRS
+    run_stamp = re.compile(r"(" + re.escape(BEFORE_MIGRATE) + "|" + re.escape(BEFORE_IMPORT) + r")-(\d{8}-\d{6})")
+    stamped = run_stamp.fullmatch(marker[0]) if marker else None
+    # A marker that names no run (emptied, edited): every run after the unfinished one was refused, so the newest
+    # stamp set aside is the one it moved; an older one is what an earlier, verified import left behind.
+    named = stamped or max(
+        (m for n in graph if is_set_aside(n) and (m := run_stamp.search(n))), key=lambda m: m.group(2), default=None)
+    before = named.group(0) if named else None
+    failed = set_aside_suffix(FAILED_IMPORT if named and named.group(1) == BEFORE_IMPORT else FAILED_MIGRATE,
+                              named.group(2) if named else datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    originals = [f for f in SQLITE_FILES if before and f"{f}.{before}" in graph]
+    worlds_too = bool(named) and named.group(1) == BEFORE_IMPORT
+    swapped = [d for d in WORLD_DIRS if worlds_too and f"{d}.{before}" in worlds]
+    # What was in place before the run: as the marker recorded it, and whatever the run set aside (a marker with no
+    # record names nothing else). Everything else in place is the run's, set aside, never deleted.
+    held = {*(marker[1:] if stamped else ()), *originals, *swapped}
+
+    # Unquoted, and nothing any shell expands: refuse_unfinished_copy prints this inside double quotes, for bash, zsh,
+    # PowerShell and cmd alike.
+    def undo(name: str) -> str:
+        aside = f"{{ [ ! -e {name} ] || mv {name} {name}.{failed}; }}"
+        if name not in held:
+            return f"{aside} && "
+        return f"{{ [ ! -e {name}.{before} ] || {{ {aside} && mv {name}.{before} {name}; }}; }} && "
+
+    script = (f"cd {GRAPH_DIR} && if [ -e {UNVERIFIED_COPY} ]; then "
+              + (f"{{ [ ! -d {WORLD_BASE} ] || {{ cd {WORLD_BASE} && " + "".join(undo(d) for d in WORLD_DIRS)
+                 + f"true; }}; }} && cd {GRAPH_DIR} && " if worlds_too else "")
+              + "".join(undo(f) for f in SQLITE_FILES) + f"rm {UNVERIFIED_COPY}; fi")
+    kept = [f"{GRAPH_DIR}/{n}" for n in graph if before and n.endswith(f".{before}")] + [f"{WORLD_BASE}/{d}.{before}" for d in swapped]
+    return _Recovery(script, failed, before, originals, swapped, kept)
 
 
 def refuse_unfinished_copy() -> None:
@@ -340,50 +414,25 @@ def refuse_unfinished_copy() -> None:
     it back as one and take the mark off. The refusal names what the earlier run set aside and the command that puts
     it back. With Docker not answering there is nothing to read, and that is refused too: a run that went on would
     find Docker back by its next step, and set the half copy aside as this appliance's graph."""
-    from .bundle import WORLD_BASE  # late: bundle imports this module
-    from .bundleimport import WORLD_DIRS
-    run = _in_data_volume(f"cd {GRAPH_DIR} 2>/dev/null && [ -e {UNVERIFIED_COPY} ] || exit 0; "
-                          f"head -n 1 {UNVERIFIED_COPY}; echo; ls -a; echo /; "
-                          # two deep: the shared setup the worlds travel with is admin/<name>
-                          f"cd {WORLD_BASE} 2>/dev/null && find . -maxdepth 2; true")
-    if run is None or run.returncode != 0:
+    look = _look()
+    if look is None:
         raise SetupError(f"Docker did not answer a look at {GRAPH_DIR}, so whether an earlier copy is unfinished there "
                          "is unknown. Nothing was changed — is Docker running?")
-    if not run.stdout.strip():
+    if not look:
         return
-    head, _, rest = run.stdout.partition("\n")
-    graph, _, worlds = rest.partition("\n/\n")
-    graph, worlds = graph.split(), [w.removeprefix("./") for w in worlds.split()]
-    run_stamp = re.compile(r"(" + re.escape(BEFORE_MIGRATE) + "|" + re.escape(BEFORE_IMPORT) + r")-(\d{8}-\d{6})")
-    # A marker that names no run (emptied, edited): every run after the unfinished one was refused, so the newest
-    # stamp set aside is the one it moved; an older one is what an earlier, verified import left behind.
-    named = run_stamp.fullmatch(head.strip()) or max(
-        (m for n in graph if is_set_aside(n) and (m := run_stamp.search(n))), key=lambda m: m.group(2), default=None)
-    before = named.group(0) if named else None
-    failed = set_aside_suffix(FAILED_IMPORT if named and named.group(1) == BEFORE_IMPORT else FAILED_MIGRATE,
-                              named.group(2) if named else datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
-    originals = [f for f in SQLITE_FILES if before and f"{f}.{before}" in graph]
-    swapped = [d for d in WORLD_DIRS if before and f"{d}.{before}" in worlds]
-    # Only while the mark is there, and the mark removed last: run twice, the second finds none and moves nothing,
-    # where it would have set the graph just put back aside, over the half copy.
-    script = (f"cd {GRAPH_DIR} && if [ -e {UNVERIFIED_COPY} ]; then "
-              + (f"cd {WORLD_BASE} && {_moves(WORLD_DIRS, failed)} " + "".join(f"mv {d}.{before} {d} && " for d in swapped)
-                 + f"cd {GRAPH_DIR} && " if swapped else "")
-              + f"{_moves(SQLITE_FILES, failed)} " + "".join(f"mv {f}.{before} {f} && " for f in originals)
-              + f"rm {UNVERIFIED_COPY}; fi")
-    kept = [f"{GRAPH_DIR}/{n}" for n in graph if before and n.endswith(f".{before}")] + [f"{WORLD_BASE}/{d}.{before}" for d in swapped]
-    if originals or swapped:
-        what = ("  What it set aside is on the data volume: " + ", ".join(kept) + ".\n  To put it back, and the half "
-                f"copy aside as *.{failed}:")
+    back = _recovery(*look)
+    if back.originals or back.swapped:
+        what = ("  What it set aside is on the data volume: " + ", ".join(back.kept) + ".\n  To put it back, and the half "
+                f"copy aside as *.{back.failed}:")
     else:
         what = (f"  It set no graph aside in {GRAPH_DIR}: this appliance's graph is in the store .env names.\n"
-                f"  To set the half copy aside as *.{failed}:")
+                f"  To set the half copy aside as *.{back.failed}:")
     raise SetupError(
         f"{GRAPH_DIR} holds a copy an earlier `graph migrate` or `embabel import` began and never finished: its "
         f"rollback was cut short, and the copy is still marked unverified ({GRAPH_DIR}/{UNVERIFIED_COPY}). Another "
         f"run would take that half copy for this appliance's graph. Nothing was changed.\n{what}\n"
         f"    {embabel_command('down')}\n"
-        f'    docker run --rm -v {volume_name(DATA_VOLUME)}:/data {BACKUP_HELPER_IMAGE} sh -c "{script}"\n'
+        f'    docker run --rm -v {volume_name(DATA_VOLUME)}:/data {BACKUP_HELPER_IMAGE} sh -c "{back.script}"\n'
         f"    {embabel_command('up')}\n"
         "  then run this again.")
 
@@ -394,15 +443,15 @@ def _copy_verified() -> None:
         raise SetupError("The copy verified, but the data volume could not be written to record that.")
 
 
-def _drop_copy(suffix: str, restore: str = "") -> bool:
-    """A rollback's: the copy set aside, then what [restore] names (the suffix the files before it were set aside
-    under) put back, and only then the marker removed — left wherever this stops, the files are still no graph.
-    Whether all of it happened. With no marker there is no copy (_mark_copy stopped before writing one), and the
-    files in place are the ones that were there before: setting them aside would strand them."""
-    back = "".join(f'{{ [ ! -e "{f}.{restore}" ] || mv "{f}.{restore}" "{f}"; }} && '
-                   for f in SQLITE_FILES if restore)
-    return _set_aside([], "", then=f'{{ [ ! -e {UNVERIFIED_COPY} ] || {{ {_moves(SQLITE_FILES, suffix)} true; }}; }} && '
-                                   f'{back}rm -f {UNVERIFIED_COPY}')
+def _drop_copy() -> bool:
+    """A rollback's: the recovery a refused run would print, run now — the copy set aside, what the run set aside put
+    back, the worlds too after an import, and the marker removed last. Whether all of it happened. With no marker
+    nothing was moved: _mark_copy writes it before it moves anything."""
+    look = _look()
+    if not look:
+        return look is False
+    run = _in_data_volume(_recovery(*look).script)
+    return run is not None and run.returncode == 0
 
 
 def _put_back(backups: tuple[str, str | None]) -> None:
