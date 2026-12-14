@@ -558,9 +558,11 @@ for fails in (False, True):
 # (Docker gone, a second Ctrl-C), the copy stays beside a .env with no GRAPH_TYPE, and the next look must not read it
 # as this install's graph and pin EMBABEL over half of it. The marker written before the boot is what says so.
 
-def migrate_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False):
+def migrate_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False,
+                      interrupt_verified=False, lose_verified=False):
     """One `graph migrate --to embabel` from Neo4j against a scratch data volume, run by the real shell scripts.
-    Returns (what was raised, the files left in /data/graph, what the probe saw there, .env after)."""
+    [interrupt_verified]: Ctrl-C as the marker comes off the verified copy, after the volume did it; [lose_verified],
+    Docker's answer to that lost. Returns (what was raised, the files left in /data/graph, what the probe saw there, .env after)."""
     with tempfile.TemporaryDirectory() as checkout, tempfile.TemporaryDirectory() as data:
         with open(os.path.join(checkout, ".env"), "w") as f:
             f.write(EXISTING)
@@ -569,7 +571,12 @@ def migrate_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False,
         def in_volume(script, timeout=300):
             if not docker["up"]:
                 return None
-            return Volume(data).run(["sh", "-c", script])
+            done = Volume(data).run(["sh", "-c", script])
+            if interrupt_verified and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
+                raise KeyboardInterrupt
+            if lose_verified and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
+                return None
+            return done
 
         def boot(move):
             open(os.path.join(data, "graph", "graph.sqlite"), "w").close()   # the copy, half written
@@ -642,6 +649,16 @@ check(isinstance(raised, graphmigrate.MigrationFailed) and "could not be written
       f"a verified copy whose marker stayed was switched over: {raised!r}")
 check(ownfiles.UNVERIFIED_COPY in left and view is not graphdecide.UNKNOWN and graph_in(view) is None and "GRAPH_TYPE" not in env,
       f"a verified copy still marked unverified was read as the graph: {left} {env.get('GRAPH_TYPE')!r}")
+# The stop lands as the marker comes off the verified copy, the volume having done it: .env goes back with no
+# GRAPH_TYPE and the app restarts on Neo4j, so the copy, unmarked, must not be left where the next look takes it for
+# the graph and pins EMBABEL over what Neo4j took since. Set aside, as any failed copy is.
+for how in ("interrupt_verified", "lose_verified"):
+    raised, left, view, env = migrate_on_volume(**{how: True})
+    check(isinstance(raised, (KeyboardInterrupt, graphmigrate.MigrationFailed)) and "GRAPH_TYPE" not in env,
+          f"{how}: {raised!r}, .env naming {env.get('GRAPH_TYPE')!r}")
+    check(view is not graphdecide.UNKNOWN and graph_in(view) is None and "graph.sqlite" not in left
+          and any(n.startswith(f"graph.sqlite.{ownfiles.FAILED_MIGRATE}-") for n in left),
+          f"{how}: the copy a rolled-back move unmarked is read as the graph: {left}")
 # The marker cannot be written: nothing is copied at all.
 raised, left, view, env = migrate_on_volume(prepare_fails=True)
 check(isinstance(raised, graphmigrate.MigrationFailed) and "graph.sqlite" not in left,

@@ -163,17 +163,19 @@ def migrate(move: Move) -> dict:
     _compose(move.mode, "stop", move.service, capture=True)
     created = move.target in stores.SERVER_SETTINGS and not stores.volume_held(move.target)
     tables = None
+    unmarking = False
     try:
         _prepare_target(move, stamp)
         tables = _target_tables(move, created)
         report = _import(move)
         _check(report, move)
         if move.target == "sqlite":
+            unmarking = True
             _copy_verified()
     except (SetupError, KeyboardInterrupt) as failure:
         # Ctrl-C too: left where it stopped, .env would name a target holding part of a graph, and the next
         # start would open it and write there while the rest stayed in the source.
-        left = _roll_back(move, backups, created, tables)
+        left = _roll_back(move, backups, created, tables, stamp if unmarking else None)
         if isinstance(failure, KeyboardInterrupt):
             print(f"  Interrupted; the appliance is back on {move.source}, its graph never changed.{left}")
             raise
@@ -263,8 +265,10 @@ def _target_tables(move: Move, created: bool) -> _TargetTables | None:
     return _TargetTables(image, prefix, storetables.tables_under(image, move.target, prefix))
 
 
-def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, tables: _TargetTables | None) -> str:
-    """Back on the source store; returns what to say about the tables the attempt wrote into a server it kept."""
+def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, tables: _TargetTables | None,
+               unmarked: str | None = None) -> str:
+    """Back on the source store; returns what to say about the tables the attempt wrote into a server it kept.
+    [unmarked]: the run's stamp, when the stop landed as _copy_verified ran."""
     print(f"  {warn('!')} Rolling back to {move.source}.")
     left = ""
     # The old .env goes back however this ends — Docker gone, a second Ctrl-C: left naming the target, the next
@@ -273,7 +277,18 @@ def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, table
         _compose(move.mode, "stop", move.service, capture=True)
         if move.target == "sqlite":
             # what _prepare_target set aside goes back: a snapshot appliance's own journal is among it
-            _drop_copy()
+            if not _drop_copy(unmarking=unmarked is not None) and unmarked is not None and _look() is False:
+                # The volume took the mark off a copy that verified, and .env goes back to the source: left in place
+                # the copy reads as the graph (graphview), and an install that declares no engine is pinned EMBABEL
+                # over what the source takes after this restart. Every store file there is the run's, since
+                # _mark_copy set aside all that were in place: set aside, and those put back.
+                failed, before = set_aside_suffix(FAILED_MIGRATE, unmarked), set_aside_suffix(BEFORE_MIGRATE, unmarked)
+                run = _in_data_volume(f"cd {GRAPH_DIR} && " + "".join(
+                    f"{{ [ ! -e {f} ] || mv {f} {f}.{failed}; }} && {{ [ ! -e {f}.{before} ] || mv {f}.{before} {f}; }} && "
+                    for f in SQLITE_FILES) + "true")
+                if run is None or run.returncode != 0:
+                    left = (f"\n  The copy had verified, and could not be set aside: {GRAPH_DIR}/graph.sqlite is it, and what "
+                            f"was there before is *.{before}.")
         elif created:
             stores.remove_bundled(move.target)
         else:
