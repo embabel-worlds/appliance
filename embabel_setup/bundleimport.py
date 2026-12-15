@@ -142,7 +142,7 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
         # Ctrl-C too, as graphmigrate: left where it stopped, .env would name a store holding part of the bundle.
         back = _roll_back(mode, service, image, backups, stamp, move.target, swapped, unmarking, run_engine)
         left = "" if move.target == "sqlite" else storetables.after_rollback(image, move.target, prefix, before)
-        # Not back: Docker went, or the stop landed as a verified copy was unmarked, so the bundle may be in place.
+        # Not back: Docker went before the recovery finished, so the bundle may be in place, marked or not.
         said = ("Nothing was kept: this appliance is back as it was" if back else
                 "Its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
                 f"as *.{set_aside_suffix(BEFORE_IMPORT, stamp)}, to move back")

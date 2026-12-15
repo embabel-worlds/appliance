@@ -10,8 +10,9 @@ next look to read as this install's graph. So the copy is marked unverified befo
 mark comes off only once it verified or was set aside, and the store probe reads a marked directory, or a file
 this CLI set aside, as no store at all.
 
-Docker can stop after any single move, and the check walks every such point for three kinds of appliance, then
-the recovery the next run prints, itself cut short after each of its moves and run again.
+Docker can stop after any single move, or answer a call that did its work with nothing, or Ctrl-C land as it
+returns; the check walks every such point for three kinds of appliance, then the recovery the next run prints,
+itself cut short after each of its moves and run again.
 
 What is real here: the shell scripts that set aside, mark and put back, run by `sh` against a scratch tree that
 stands in for the data volume, and the probe that reads it. What is patched: Docker, compose, and the import boot
@@ -473,6 +474,10 @@ check(MARKER in left and seen is False and "back as it was" not in str(raised),
 # each of its own moves and then run again as printed or as a new refusal prints it, must end with this appliance's
 # files in place, nothing of them deleted, and the marker gone. The appliances: one on SQLite with worlds, one with
 # neither (a fresh install), and a snapshot one moving its journal; both outcomes, both kinds of stop.
+# A stop can also come just after a call did its work: then every call runs whole and one's reply is lost — no
+# answer, Docker gone or back — or Ctrl-C lands as it returns. The two bugs this walk once missed were there: a
+# verified copy unmarked by the volume, and the rollback not told. A run that rolled back owes this appliance's files
+# back, unless what it said admits they may not be (Docker went before the recovery ran).
 BUDGET = os.path.join(tempfile.mkdtemp(), "budget")
 PRELUDE = (f'_step() {{ r=$(cat {BUDGET}); [ "$r" -gt 0 ] || exit 99; printf %s $((r-1)) > {BUDGET}; }}; '
            'mv() { _step; command mv "$@"; }; rm() { _step; command rm "$@"; }; ')
@@ -487,8 +492,23 @@ def budget(n=None):
         return int(f.read())
 
 
+def lost(docker):
+    """After a call did its work: whether its reply is lost, the [docker]["lose"]th call's (Ctrl-C raises)."""
+    if docker.get("lose") is None:
+        return False
+    docker["calls"] += 1
+    if docker["calls"] - 1 != docker["lose"]:
+        return False
+    docker["stopped"] = True
+    if docker["ctrlc"]:
+        raise KeyboardInterrupt
+    docker["up"] = docker["blip"]
+    return True
+
+
 def stepped(root, docker):
-    """run_in, each move drawn from the budget; [docker] {"up", "blip", "stopped"}."""
+    """run_in, each move drawn from the budget; [docker] {"up", "blip", "stopped"}, and "lose", "calls", "ctrlc"
+    for a lost reply."""
     def run(script, **_k):
         if not docker["up"]:
             return None
@@ -497,7 +517,7 @@ def stepped(root, docker):
             docker.update(up=docker["blip"], stopped=True)
             budget(PLENTY if docker["blip"] else 0)
             return None
-        return done
+        return None if lost(docker) else done
     return run
 
 
@@ -517,8 +537,9 @@ def contents(root):
     return [open(os.path.join(d, f)).read() for d, _dirs, files in os.walk(root) for f in files]
 
 
-def stopping(verb, root, docker, env_text, verify):
-    """One run of [verb] on [root] whose import boot verifies or not, Docker as [docker] and the budget allow."""
+def stopping(verb, root, docker, env_text, verify) -> str:
+    """One run of [verb] on [root] whose import boot verifies or not, Docker as [docker] and the budget allow; what it
+    printed and raised."""
     def helper(_image, script, **_k):
         done = stepped(root, docker)(script)
         return (subprocess.CompletedProcess([], 125, b"", b"") if done is None else
@@ -541,6 +562,8 @@ def stopping(verb, root, docker, env_text, verify):
                 for name in ("graph.sqlite", "graph.sqlite-wal"):
                     with open(os.path.join(root, "graph", name), "w") as f:
                         f.write(f"half:{name}")
+        if docker["up"] and lost(docker):
+            return subprocess.CompletedProcess(argv, 1, "", "")
         return subprocess.CompletedProcess(argv, 0 if docker["up"] else 1, "", "")
 
     def follow(_move):
@@ -568,7 +591,7 @@ def stopping(verb, root, docker, env_text, verify):
                   patch.object(bundleimport, "_embedding_note", return_value=""),
                   patch.object(bundleimport, "_our_embedding_model", return_value=""),
                   patch.object(bundleimport.stores, "bundled_service", return_value=None),
-                  contextlib.redirect_stdout(io.StringIO())):
+                  contextlib.redirect_stdout(out := io.StringIO())):
             stack.enter_context(p)
         settings.use_instance(settings.DEFAULT_INSTANCE)
         try:
@@ -577,8 +600,9 @@ def stopping(verb, root, docker, env_text, verify):
             else:
                 graphmigrate.refuse_unfinished_copy()
                 graphmigrate.migrate(graphmigrate.Move("worlds", "sqlite", "neo4j"))
-        except (SetupError, KeyboardInterrupt):
-            pass
+        except (SetupError, KeyboardInterrupt) as e:
+            return out.getvalue() + str(e)
+        return out.getvalue()
 
 
 def printed(root):
@@ -601,7 +625,10 @@ SHAPES = (("import", ("graph.sqlite", "graph.sqlite-wal"), ("users", "admin/real
           ("import", (), (), NEO4J_ENV), ("migrate", ("memory.journal",), (), NEO4J_ENV))
 stops = paths = 0
 wrong = {}
-for (verb, store, own, env_text), verify, blip in itertools.product(SHAPES, (False, True), (False, True)):
+# How a run stops: Docker gone at the kth move, or for that one call; the kth call's reply lost, Docker gone, back,
+# or Ctrl-C.
+STOPS = (("move", False), ("move", True), ("reply", False), ("reply", True), ("ctrlc", True))
+for (verb, store, own, env_text), verify, (how, blip) in itertools.product(SHAPES, (False, True), STOPS):
     for k in itertools.count():
         with tempfile.TemporaryDirectory() as data:
             os.makedirs(os.path.join(data, "graph"))
@@ -617,20 +644,23 @@ for (verb, store, own, env_text), verify, blip in itertools.product(SHAPES, (Fal
                 with open(path, "w") as f:
                     f.write(f"original:{name}")
             original, kept = place(data), contents(data)
-            docker = {"up": True, "blip": blip, "stopped": False}
-            budget(k)
-            stopping(verb, data, docker, env_text, verify)
+            docker = {"up": True, "blip": blip, "stopped": False, "lose": None if how == "move" else k, "calls": 0,
+                      "ctrlc": how == "ctrlc"}
+            budget(k if how == "move" else PLENTY)
+            said = stopping(verb, data, docker, env_text, verify)
             stops += 1
             case = f"{verb} of {store or 'no graph'} and {own or 'no worlds'}, {'verified' if verify else 'failed'}, " \
-                   f"Docker {'blipping' if blip else 'gone'} after {k} steps"
+                   f"{'Ctrl-C' if how == 'ctrlc' else 'Docker ' + ('blipping' if blip else 'gone')} after {k} " \
+                   f"{'steps' if how == 'move' else 'calls, the last unanswered'}"
+            took = verify and ("Rolling back" not in said or "may not be" in said or "did not confirm" in said)
             verified = {**original, "marker": False, **{n: None for n in graphmigrate.SQLITE_FILES},
                         "graph.sqlite": "half:graph.sqlite", "graph.sqlite-wal": "half:graph.sqlite-wal",
                         **({n: f"bundle:{n}" if n in BUNDLE_WORLDS else None for n in bundleimport.WORLD_DIRS}
                            if verb == "import" else {})}
             line = printed(data)
             if line is None:
-                if place(data) not in (original, verified if verify else original):
-                    wrong.setdefault((verb, store, own, blip, "not refused"), f"{case}: not refused, and not as it was: {place(data)}")
+                if place(data) not in (original, verified if took else original):
+                    wrong.setdefault((verb, store, own, how, blip, "not refused"), f"{case}: not refused, and not as it was: {place(data)}")
             else:
                 left = tempfile.mkdtemp()
                 shutil.copytree(data, left, dirs_exist_ok=True)
@@ -644,16 +674,18 @@ for (verb, store, own, env_text), verify, blip in itertools.product(SHAPES, (Fal
                     recovering(data, line if then == "as printed" else printed(data) or "true")
                     recovering(data, line)
                     if place(data) != original or printed(data) is not None:
-                        wrong.setdefault((verb, store, own, blip, "recovery", then), f"{case}, recovery cut after {j} moves, then run {then}: "
+                        wrong.setdefault((verb, store, own, how, blip, "recovery", then), f"{case}, recovery cut after {j} moves, then run {then}: "
                                                                    f"{place(data)}, not {original}")
                 shutil.rmtree(left)
             if any(c not in contents(data) for c in kept):
-                wrong.setdefault((verb, store, own, blip, "deleted"), f"{case}: deleted {[c for c in kept if c not in contents(data)]}")
+                wrong.setdefault((verb, store, own, how, blip, "deleted"), f"{case}: deleted {[c for c in kept if c not in contents(data)]}")
+            if "back as it was" in said and place(data) != original:
+                wrong.setdefault((verb, store, own, how, blip, "said back"), f"{case}: said back as it was, but {place(data)}")
             if not docker["stopped"]:
                 break
 for message in wrong.values():
     check(False, message)
-check(stops > 100 and paths > 500, f"the stop points were not walked: {stops} stops, {paths} recovery paths")
+check(stops > 300 and paths > 500, f"the stop points were not walked: {stops} stops, {paths} recovery paths")
 
 # ── the probe: a marked directory, and what this CLI set aside, are not stores ──
 with tempfile.TemporaryDirectory() as data:

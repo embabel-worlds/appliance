@@ -877,7 +877,9 @@ anything in `/data/graph` is set aside — the mark records what was in place, s
 later and was not then is the attempt's — and the mark comes off only once the copy verified, or
 once a rollback has set the copy aside and put back what it moved. If the rollback is cut short (Docker stops, a second Ctrl-C), the
 half copy stays marked, and the CLI never takes it, or a file it set aside, for the appliance's
-graph. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
+graph. A stop just as the mark comes off a copy that verified (Ctrl-C, or Docker's answer lost)
+marks it again and rolls back the same way; if Docker is gone by then, the message says the copy
+may still be in place unmarked. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
 the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<time>`.
 
 While the mark is there, `embabel graph migrate` and `embabel import` refuse before they stop or
@@ -1000,8 +1002,7 @@ what it holds, and asks. Then:
    that prefix held nothing before it); if the drop cannot be made, the message names the prefix to
    drop by hand. A SQLite copy is marked unverified, as a migration's is, until it verifies or is
    set aside; while a cut-short one is still marked, the import refuses to start and says how to
-   recover (see `embabel graph migrate`). A Ctrl-C just as a verified copy is unmarked can leave the
-   bundle in place; the message then says so, and this appliance's files stay as `*.before-import-<time>`.
+   recover (see `embabel graph migrate`), a stop just as a verified copy is unmarked included.
 
 This appliance's settings, keys and credentials are kept. A bundle carries no passwords, so the
 imported users have none here: `--login ann` sets one for `ann` (asked for, or read from
