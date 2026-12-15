@@ -559,10 +559,10 @@ for fails in (False, True):
 # as this install's graph and pin EMBABEL over half of it. The marker written before the boot is what says so.
 
 def migrate_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False,
-                      interrupt_verified=False, lose_verified=False):
+                      interrupt_verified=False, lose_verified=False, gone_verified=False):
     """One `graph migrate --to embabel` from Neo4j against a scratch data volume, run by the real shell scripts.
     [interrupt_verified]: Ctrl-C as the marker comes off the verified copy, after the volume did it; [lose_verified],
-    Docker's answer to that lost. Returns (what was raised, the files left in /data/graph, what the probe saw there, .env after)."""
+    Docker's answer to that lost; [gone_verified], Docker gone from then on. Returns (what was raised, the files left in /data/graph, what the probe saw there, .env after)."""
     with tempfile.TemporaryDirectory() as checkout, tempfile.TemporaryDirectory() as data:
         with open(os.path.join(checkout, ".env"), "w") as f:
             f.write(EXISTING)
@@ -574,7 +574,8 @@ def migrate_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False,
             done = Volume(data).run(["sh", "-c", script])
             if interrupt_verified and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
                 raise KeyboardInterrupt
-            if lose_verified and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
+            if (lose_verified or gone_verified) and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
+                docker["up"] = not gone_verified
                 return None
             return done
 
@@ -659,6 +660,10 @@ for how in ("interrupt_verified", "lose_verified"):
     check(view is not graphdecide.UNKNOWN and graph_in(view) is None and "graph.sqlite" not in left
           and any(n.startswith(f"graph.sqlite.{ownfiles.FAILED_MIGRATE}-") for n in left),
           f"{how}: the copy a rolled-back move unmarked is read as the graph: {left}")
+# ...and Docker gone with that answer: the copy stays unmarked, and the failure says what it is.
+raised, left, view, env = migrate_on_volume(gone_verified=True)
+check(isinstance(raised, graphmigrate.MigrationFailed) and "graph.sqlite is that copy" in str(raised)
+      and "GRAPH_TYPE" not in env, f"a verified copy left unmarked, Docker gone, went unsaid: {raised!r} {left}")
 # The marker cannot be written: nothing is copied at all.
 raised, left, view, env = migrate_on_volume(prepare_fails=True)
 check(isinstance(raised, graphmigrate.MigrationFailed) and "graph.sqlite" not in left,
@@ -669,7 +674,7 @@ check(isinstance(raised, graphmigrate.MigrationFailed) and "graph.sqlite" not in
 # reads that directory the same way: a half bundle a cut-short rollback left there must not read as the install's graph.
 
 def import_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False, prepare_fails=False, env_text=EXISTING,
-                     run_engine="NEO4J", original=None):
+                     run_engine="NEO4J", original=None, interrupt_verified=False, lose_verified=False):
     """One `embabel import` against a scratch data volume, run by the real shell scripts; [original] is a graph.sqlite
     already in /data/graph. Returns (what was raised, the files left in /data/graph, what the probe saw there, .env
     after, the contents of graph.sqlite after)."""
@@ -685,7 +690,12 @@ def import_on_volume(*, fail=None, docker_dies=False, interrupt_rollback=False, 
         def in_volume(script, timeout=300):
             if not docker["up"]:
                 return None
-            return Volume(data).run(["sh", "-c", script])
+            done = Volume(data).run(["sh", "-c", script])
+            if interrupt_verified and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
+                raise KeyboardInterrupt
+            if lose_verified and re.search(rf"rm -f \S*{ownfiles.UNVERIFIED_COPY}", script):
+                return None
+            return done
 
         def boot(move):
             os.makedirs(os.path.join(data, "graph"), exist_ok=True)
@@ -753,6 +763,13 @@ check(isinstance(raised, KeyboardInterrupt) and "GRAPH_TYPE" not in env and "gra
 raised, left, view, env, _ = import_on_volume(docker_dies=True)
 check(isinstance(raised, SetupError) and ownfiles.UNVERIFIED_COPY in left and graph_in(view) is None and "GRAPH_TYPE" not in env,
       f"a verified import whose marker stayed was switched over: {raised!r} {left} {env.get('GRAPH_TYPE')!r}")
+# The stop lands as the marker comes off the verified bundle, as for a move: .env goes back with no GRAPH_TYPE, so the
+# bundle, unmarked, must not be left where the next look takes it for the graph and pins EMBABEL over the Neo4j.
+for how in ("interrupt_verified", "lose_verified"):
+    raised, left, view, env, _ = import_on_volume(**{how: True})
+    check(isinstance(raised, (KeyboardInterrupt, SetupError)) and "GRAPH_TYPE" not in env
+          and view is not graphdecide.UNKNOWN and graph_in(view) is None and "graph.sqlite" not in left,
+          f"{how}: the bundle a rolled-back import unmarked is read as the graph: {left} {env.get('GRAPH_TYPE')!r}")
 raised, left, view, env, _ = import_on_volume(prepare_fails=True)
 check(isinstance(raised, SetupError) and "graph.sqlite" not in left, f"an import ran with no marker written: {raised!r} {left}")
 # An Embabel appliance on SQLite in /data/graph: its graph is set aside for the bundle, and a rollback puts it back.

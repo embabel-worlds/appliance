@@ -251,19 +251,18 @@ check(env.get("GRAPH_TYPE") == "EMBABEL", f"a cut-short import rollback left .en
 check(isinstance(raised, SetupError) and "back as it was" not in str(raised) and f"before-import-{STAMP}" in str(raised),
       f"a cut-short import rollback said: {raised!r}")
 
-# ...and when Ctrl-C lands as the marker comes off a copy that verified: the volume took the mark off, so the copy is
-# the bundle's and nothing is left to say what was in place. The rollback cannot put it back, and does not say it did.
+# ...and when Ctrl-C lands as the marker comes off a copy that verified: the volume took the mark off, so the rollback
+# marks it again and runs the same recovery: _mark_copy set aside all that was in place, so what is aside under the
+# run's suffix is this appliance's. Its graph and worlds are back, and the bundle aside.
 raised, left, seen, env, held = on_volume("import", env_text=SQLITE_ENV, original="original", interrupt_verified=True)
-check(isinstance(raised, KeyboardInterrupt) and "back as it was" not in said[0] and f"before-import-{STAMP}" in said[0],
+check(isinstance(raised, KeyboardInterrupt) and "back as it was" in said[0],
       f"an import interrupted as its verified copy was unmarked said: {said[0]!r}")
-check(f"graph.sqlite.before-import-{STAMP}" in left, f"an import interrupted as its copy was unmarked lost its graph: {left}")
-check("once Docker answers" not in said[0], f"an import interrupted as its copy was unmarked blamed Docker: {said[0]!r}")
-# ...and when Docker's answer to that is lost: the copy may be in place, so the failure says neither that nothing was
-# kept nor that the appliance is back.
+check(held == "original" and MARKER not in left and f"graph.sqlite.failed-import-{STAMP}" in left
+      and worlds["users"] == ["original"], f"an import interrupted as its copy was unmarked lost its graph: {left} {worlds}")
+# ...and when Docker's answer to that is lost: the same.
 raised, left, seen, env, held = on_volume("import", env_text=SQLITE_ENV, original="original", lose_verified=True)
-check(isinstance(raised, SetupError) and "Nothing was kept" not in str(raised) and "back as it was" not in str(raised)
-      and f"before-import-{STAMP}, to move back" in str(raised),
-      f"an import whose unmarking went unanswered said: {raised!r}")
+check(isinstance(raised, SetupError) and "back as it was" in str(raised) and held == "original" and MARKER not in left,
+      f"an import whose unmarking went unanswered said: {raised!r} {left}")
 
 # A failed migration puts back what it set aside in /data/graph too: a journal or SQLite file that was there (the
 # graph a snapshot appliance runs on is its memory.journal, set aside as the target is readied).

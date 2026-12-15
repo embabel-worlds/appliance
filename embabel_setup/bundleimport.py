@@ -236,7 +236,7 @@ def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target:
             # The worlds and the graph in one script, the one a refused run prints: the marker records which worlds
             # were this appliance's, so a swap cut short half way is undone as far as it went, and the mark stays
             # until all of it is back.
-            back = _drop_copy(unmarking)
+            back = _drop_copy(before if unmarking else None)
         else:
             undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
                               for d in WORLD_DIRS)

@@ -277,18 +277,13 @@ def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, table
         _compose(move.mode, "stop", move.service, capture=True)
         if move.target == "sqlite":
             # what _prepare_target set aside goes back: a snapshot appliance's own journal is among it
-            if not _drop_copy(unmarking=unmarked is not None) and unmarked is not None and _look() is False:
-                # The volume took the mark off a copy that verified, and .env goes back to the source: left in place
-                # the copy reads as the graph (graphview), and an install that declares no engine is pinned EMBABEL
-                # over what the source takes after this restart. Every store file there is the run's, since
-                # _mark_copy set aside all that were in place: set aside, and those put back.
-                failed, before = set_aside_suffix(FAILED_MIGRATE, unmarked), set_aside_suffix(BEFORE_MIGRATE, unmarked)
-                run = _in_data_volume(f"cd {GRAPH_DIR} && " + "".join(
-                    f"{{ [ ! -e {f} ] || mv {f} {f}.{failed}; }} && {{ [ ! -e {f}.{before} ] || mv {f}.{before} {f}; }} && "
-                    for f in SQLITE_FILES) + "true")
-                if run is None or run.returncode != 0:
-                    left = (f"\n  The copy had verified, and could not be set aside: {GRAPH_DIR}/graph.sqlite is it, and what "
-                            f"was there before is *.{before}.")
+            before = set_aside_suffix(BEFORE_MIGRATE, unmarked) if unmarked else None
+            if not _drop_copy(before) and unmarked is not None:
+                # Docker gone, or its answer lost: the copy may still be in place with no mark
+                left = (f"\n  The copy had verified as the stop came, and Docker did not confirm it was set aside: unless "
+                        f"{GRAPH_DIR}/{UNVERIFIED_COPY} or graph.sqlite.{set_aside_suffix(FAILED_MIGRATE, unmarked)} is "
+                        f"there, {GRAPH_DIR}/graph.sqlite is that copy and not this appliance's graph, and what was there "
+                        f"before is *.{before}.")
         elif created:
             stores.remove_bundled(move.target)
         else:
@@ -468,15 +463,21 @@ def _copy_verified() -> None:
         raise SetupError("The copy verified, but the data volume could not be written to record that.")
 
 
-def _drop_copy(unmarking: bool = False) -> bool:
+def _drop_copy(unmarked: str | None = None) -> bool:
     """A rollback's: the recovery a refused run would print, run now — the copy set aside, what the run set aside put
     back, the worlds too after an import, and the marker removed last. Whether all of it happened. With no marker
-    nothing was moved: _mark_copy writes it before it moves anything — unless [unmarking], a stop as _copy_verified
-    ran, which may have taken the marker off a verified copy before its run reported: then the copy is in place, what
-    the run set aside is still aside, and nothing records which is which."""
+    nothing was moved: _mark_copy writes it before it moves anything — unless [unmarked], the run's set-aside suffix
+    when the stop landed as _copy_verified ran, which may have taken the marker off a verified copy. Left so, the copy
+    reads as the graph (graphview), and an install that declares no engine is pinned EMBABEL over the store .env goes
+    back to. So the marker goes back first, naming the run alone: _mark_copy set aside everything that was in place,
+    so what is aside under that suffix is the appliance's and the rest the run's, and _recovery reads it so."""
     look = _look()
+    if look is False and unmarked is not None:
+        run = _in_data_volume(f"cd {GRAPH_DIR} && echo {unmarked} > {UNVERIFIED_COPY_TEMP} && "
+                              f"mv {UNVERIFIED_COPY_TEMP} {UNVERIFIED_COPY}")
+        look = _look() if run is not None and run.returncode == 0 else None
     if not look:
-        return look is False and not unmarking
+        return look is False
     run = _in_data_volume(_recovery(*look).script)
     return run is not None and run.returncode == 0
 
