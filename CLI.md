@@ -825,6 +825,26 @@ It moves a graph from **Neo4j** (an appliance installed before the Embabel engin
 default) into any of them, and between them: SQLite to Postgres, Postgres to Oracle, Oracle
 back to SQLite, and so on.
 
+**An appliance whose `.env` names no engine** and whose graph is in Neo4j is moved with this
+verb automatically, by the `embabel upgrade` (or `embabel up` from stopped) that starts a server
+able to do it (0.4.5 on). Only a verified copy writes `GRAPH_TYPE=EMBABEL`; anything else leaves the appliance
+on Neo4j with nothing written, says what failed, and the next start tries again (put
+`GRAPH_TYPE=NEO4J` in `.env` to stay on Neo4j for good). On a server from before 0.4.5, it is
+pinned `GRAPH_TYPE=NEO4J`, as before. An appliance whose `.env` already says `GRAPH_TYPE=NEO4J`
+is never moved without this verb. A server started by hand with no engine declared can make the
+same move itself as it starts; it records that in `/data/embabel/assistant/admin/graph.env`
+and keeps the graph in `/data/.embabel/graph/`, and the CLI reads both: such an appliance is
+pinned `GRAPH_TYPE=EMBABEL`, with its store settings pointing where the graph is. While an
+earlier copy is still marked unverified (below), that start does not move it: it says how to
+recover, and stays on Neo4j.
+
+**One at a time.** A move, the start that decides whether to make one, `embabel backup`,
+`embabel restore` and `embabel import` of a full bundle each hold a lock on the appliance's graph (`.graph-lock` in the install folder;
+the lock goes with the command that holds it, even one that was killed). A second one — another
+terminal, a cron backup during an upgrade — says what it is waiting for and waits up to 30 minutes,
+then looks again: a graph the first one moved meanwhile is not moved twice. Past 30 minutes it stops
+without having changed anything.
+
 **The server does the copy, as its engine opens.** The verb stops the app (a source server —
 Neo4j, or the old Postgres or Oracle — stays up), keeps `.env` and `secrets.env` beside the new
 ones as `*.before-graph-migrate-<time>`, readies the target, writes it into `.env`, and starts
@@ -857,7 +877,9 @@ anything in `/data/graph` is set aside — the mark records what was in place, s
 later and was not then is the attempt's — and the mark comes off only once the copy verified, or
 once a rollback has set the copy aside and put back what it moved. If the rollback is cut short (Docker stops, a second Ctrl-C), the
 half copy stays marked, and the CLI never takes it, or a file it set aside, for the appliance's
-graph. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
+graph. A stop just as the mark comes off a copy that verified (Ctrl-C, or Docker's answer lost)
+marks it again and rolls back the same way; if Docker is gone by then, the message says the copy
+may still be in place unmarked. `.env` and `secrets.env` are put back however the rollback ends. A rollback also puts back
 the SQLite or journal files it set aside in `/data/graph` as `*.before-migrate-<time>`.
 
 While the mark is there, `embabel graph migrate` and `embabel import` refuse before they stop or
@@ -980,8 +1002,7 @@ what it holds, and asks. Then:
    that prefix held nothing before it); if the drop cannot be made, the message names the prefix to
    drop by hand. A SQLite copy is marked unverified, as a migration's is, until it verifies or is
    set aside; while a cut-short one is still marked, the import refuses to start and says how to
-   recover (see `embabel graph migrate`). A Ctrl-C just as a verified copy is unmarked can leave the
-   bundle in place; the message then says so, and this appliance's files stay as `*.before-import-<time>`.
+   recover (see `embabel graph migrate`), a stop just as a verified copy is unmarked included.
 
 This appliance's settings, keys and credentials are kept. A bundle carries no passwords, so the
 imported users have none here: `--login ann` sets one for `ann` (asked for, or read from
@@ -1242,7 +1263,8 @@ kept and why — and asks you to type `yes`.
 | `--keep-dir` | keep the install folder |
 
 What goes: the appliance's containers and volumes, sandbox containers it started, `.env` and
-the shared-folder override, the MCP registration that points at this appliance (and its marked
+the shared-folder override (with the `.env` copies a graph move or a restore kept, and the graph
+lock), the MCP registration that points at this appliance (and its marked
 token block in your shell profile), **the `embabel` command** and the PATH line setup added for
 it, the Docker images it downloaded and the local embedding model, and the install folder — with
 `~/embabel` too, if that held nothing else.

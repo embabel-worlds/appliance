@@ -26,8 +26,9 @@ A SQLITE COPY IS MARKED UNVERIFIED. The import boot writes /data/graph/graph.sql
 verifies, and a rollback can be cut short (Docker gone, a second Ctrl-C) before it sets that copy aside.
 So [UNVERIFIED_COPY] goes into /data/graph before anything there is set aside, naming the run and what
 was in place, and comes out only once the copy verified, or once a rollback has put back what the run
-moved: while it is there, the store probe (pins._embabel_store_on_disk) reads the directory as holding
-no graph, and both verbs refuse to start (refuse_unfinished_copy). `embabel import` shares this, and
+moved: while it is there, the store probe (graphview) reads the copy beside it as no graph, the
+start's move of an undeclared Neo4j install (pins._move) does not begin, and both verbs refuse to start
+(refuse_unfinished_copy). `embabel import` shares this, and
 records its worlds in the marker too. The rollback and the recovery a refusal prints are one script
 (_recovery), every step of it skipped once done, so wherever Docker stops it, it can be run again.
 """
@@ -48,10 +49,13 @@ from .backup import BACKUP_HELPER_IMAGE
 from .colour import TICK, dim, warn
 from .core import MODE_SERVICE, SetupError
 from .dockerlib import _compose, _docker, container_status, service_container
+from .ownfiles import (
+    BEFORE_IMPORT, BEFORE_MIGRATE, FAILED_IMPORT, FAILED_MIGRATE, STAMP_PATTERN, UNVERIFIED_COPY, UNVERIFIED_COPY_TEMP,
+    is_set_aside, kept_settings_path, set_aside_suffix,
+)
 from .versions import mode_image
 from .settings import (
-    GRAPH_TYPE_VAR, embabel_command, env_file_value, env_path, graph_engine, set_env_var, volume_exists,
-    volume_name,
+    GRAPH_TYPE_VAR, embabel_command, env_file_value, env_path, set_env_var, volume_name,
 )
 
 DATA_VOLUME = "embabel_assistant_data"
@@ -60,20 +64,6 @@ NEO4J_REPORT = "neo4j-import.json"
 STORE_REPORT = "store-import.json"
 # What a SQLite store is on disk; set aside, never deleted, when SQLite is the target.
 SQLITE_FILES = ("graph.sqlite", "graph.sqlite-wal", "graph.sqlite-shm", "memory.journal")
-# SET ASIDE, never deleted, on the data volume: `<name>.<mark>-<stamp>`, stamp `%Y%m%d-%H%M%S`. What
-# `graph migrate` moved out of the target's way and the copy a failed one left, and the same two for
-# `embabel import` (bundleimport). None of them is a store, whatever name it starts with (pins).
-BEFORE_MIGRATE = "before-migrate"
-FAILED_MIGRATE = "failed-migrate"
-BEFORE_IMPORT = "before-import"
-FAILED_IMPORT = "failed-import"
-SET_ASIDE_MARKS = (BEFORE_MIGRATE, FAILED_MIGRATE, BEFORE_IMPORT, FAILED_IMPORT)
-_SET_ASIDE = re.compile(r"\.(" + "|".join(map(re.escape, SET_ASIDE_MARKS)) + r")-\d{8}-\d{6}$")
-# In /data/graph from before a `graph migrate` or `embabel import` boot can write a byte there until
-# the copy verified, or until a rollback has set the copy aside: while it is there the files beside it
-# are a half copy, never a graph. One name a line: the run's set-aside suffix (`before-migrate-<stamp>` or
-# `before-import-<stamp>`), then each of SQLITE_FILES, and for an import each of WORLD_DIRS, that was in place.
-UNVERIFIED_COPY = "migrate-unverified"
 NEO4J_VARS = ("GRAPH_EMBABEL_IMPORT_NEO4J_URL", "GRAPH_EMBABEL_IMPORT_NEO4J_USERNAME",
               "GRAPH_EMBABEL_IMPORT_NEO4J_PASSWORD")
 STORE_VARS = ("GRAPH_EMBABEL_IMPORT_STORE_KIND", "GRAPH_EMBABEL_IMPORT_STORE_PATH")
@@ -84,17 +74,6 @@ NEO4J_URL = "bolt://neo4j:7687"
 NO_REPORT_GRACE_SECONDS = 240
 IMPORT_TIMEOUT_SECONDS = 6 * 3600
 POLL_SECONDS = 5
-
-
-def set_aside_suffix(mark: str, stamp: str) -> str:
-    """What follows `<name>.` in a set-aside name."""
-    assert mark in SET_ASIDE_MARKS, mark
-    return f"{mark}-{stamp}"
-
-
-def is_set_aside(name: str) -> bool:
-    """A file this CLI moved out of the way: not the thing whose name it starts with."""
-    return _SET_ASIDE.search(name) is not None
 
 
 class MigrationFailed(SetupError):
@@ -112,6 +91,14 @@ class Move:
     counts: dict = field(default_factory=dict)
     neo4j: str | None = None          # the Neo4j container, when that is the source
     neo4j_password: str = ""
+    # Where an engine store's files are, read BEFORE the target is written into .env: configuring the
+    # target rewrites the journal and SQLite paths to /data/graph, and a graph the server moved into its
+    # own directory is somewhere else.
+    source_path: str = ""
+    # The GRAPH_TYPE this run's environment carried, set aside while .env names the target and put back
+    # with the old .env: an exported NEO4J would otherwise outrank the EMBABEL the import boot needs, and
+    # an undeclared Neo4j install (pins._set_run) would come back from a rollback on the Embabel overlay.
+    run_engine: str | None = None
 
     @property
     def service(self) -> str:
@@ -128,24 +115,44 @@ class Move:
 
 
 def plan(mode: str, to: str, url: str | None, username: str | None) -> Move:
-    """What `--to` asks of this appliance, refused before anything is touched when it cannot be done."""
+    """What `--to` asks of this appliance, refused before anything is touched when it cannot be done.
+
+    From the same look the engine decision takes (graphview.gather): the engine this run composes — the run's own
+    NEO4J for an undeclared Neo4j install included — whether a Neo4j volume is there, and the GRAPH_TYPE the
+    run's environment carries, which leaves with the old .env and comes back with it (Move.run_engine)."""
+    from .graphdecide import UNKNOWN
+    from .graphview import gather
     refuse_unfinished_copy()
     target = stores.TARGETS[to]
-    if graph_engine() == "NEO4J":
-        neo4j = service_container("neo4j", stopped=True)
-        if not neo4j or not volume_exists("embabel_appliance_neo4j_data"):
+    view = gather(everything=True)
+    engine = view.composed_engine
+    if engine == "NEO4J":
+        neo4j = service_container("neo4j", stopped=True, unanswered=UNKNOWN)
+        if view.neo4j_volume is UNKNOWN or neo4j is UNKNOWN:
+            raise SetupError("Docker did not answer, so whether this appliance has a Neo4j graph could not be "
+                             "looked at. Nothing was changed.")
+        if not neo4j or view.neo4j_volume is not True:
             raise SetupError("No Neo4j graph found for this appliance — is it installed here?")
         if container_status(neo4j) != "running":
             _docker("start", neo4j, timeout=120)
         password = _neo4j_password(neo4j)
-        return Move(mode, target, "neo4j", url, username, _neo4j_counts(neo4j, password), neo4j, password)
-    if graph_engine() != "EMBABEL":
-        raise SetupError(f"This appliance runs {graph_engine()}; a graph moves from Neo4j or between the Embabel engine's stores.")
+        return Move(mode, target, "neo4j", url, username, _neo4j_counts(neo4j, password), neo4j, password,
+                    run_engine=view.environment_engine)
+    if engine != "EMBABEL":
+        raise SetupError(f"This appliance runs {engine}; a graph moves from Neo4j or between the Embabel engine's stores.")
     current = stores.current_store()
     if current == target:
         raise SetupError(f"The engine already keeps its graph in {target} — there is nothing to migrate. "
                          "To move it to another server of the same kind, move it to another store first.")
-    return Move(mode, target, current, url, username)
+    return Move(mode, target, current, url, username, source_path=_store_path(current),
+                run_engine=view.environment_engine)
+
+
+def _store_path(store: str) -> str:
+    """The file an engine store is read from, as .env says now — before the target rewrites it."""
+    from .graphdecide import EMBABEL_JOURNAL, EMBABEL_SQLITE
+    return {"sqlite": env_file_value("GRAPH_EMBABEL_SQLITE_PATH") or EMBABEL_SQLITE,
+            "snapshot": env_file_value("VC_EMBABEL_JOURNAL") or EMBABEL_JOURNAL}.get(store, "")
 
 
 def migrate(move: Move) -> dict:
@@ -156,17 +163,19 @@ def migrate(move: Move) -> dict:
     _compose(move.mode, "stop", move.service, capture=True)
     created = move.target in stores.SERVER_SETTINGS and not stores.volume_held(move.target)
     tables = None
+    unmarking = False
     try:
         _prepare_target(move, stamp)
         tables = _target_tables(move, created)
         report = _import(move)
         _check(report, move)
         if move.target == "sqlite":
+            unmarking = True
             _copy_verified()
     except (SetupError, KeyboardInterrupt) as failure:
         # Ctrl-C too: left where it stopped, .env would name a target holding part of a graph, and the next
         # start would open it and write there while the rest stayed in the source.
-        left = _roll_back(move, backups, created, tables)
+        left = _roll_back(move, backups, created, tables, stamp if unmarking else None)
         if isinstance(failure, KeyboardInterrupt):
             print(f"  Interrupted; the appliance is back on {move.source}, its graph never changed.{left}")
             raise
@@ -180,11 +189,11 @@ def migrate(move: Move) -> dict:
 
 def _keep(stamp: str) -> tuple[str, str | None]:
     """The old .env and secrets.env, kept beside the new ones: they are the way back."""
-    env_backup = f"{env_path()}.before-graph-migrate-{stamp}"
+    env_backup = kept_settings_path(env_path(), stamp)
     shutil.copyfile(env_path(), env_backup)
     secrets_backup = None
     if os.path.exists(stores.secrets_path()):
-        secrets_backup = f"{stores.secrets_path()}.before-graph-migrate-{stamp}"
+        secrets_backup = kept_settings_path(stores.secrets_path(), stamp)
         shutil.copyfile(stores.secrets_path(), secrets_backup)
     return env_backup, secrets_backup
 
@@ -199,6 +208,7 @@ def _prepare_target(move: Move, stamp: str) -> None:
         note = ("# Written by `embabel graph migrate`; the Neo4j graph this appliance ran on is still in its "
                 "volume, and GRAPH_TYPE=NEO4J goes back to it.",)
         set_env_var(GRAPH_TYPE_VAR, "EMBABEL", note)
+    os.environ.pop(GRAPH_TYPE_VAR, None)
     if stores.configure(move.target, move.url, move.username):
         stores.start_bundled(move.mode, move.target)
     if move.source in stores.SERVER_SETTINGS and stores.bundled_service(move.source):
@@ -209,10 +219,7 @@ def _import_env(move: Move) -> dict:
     """The settings that switch the import on, for this one compose run."""
     if move.source == "neo4j":
         return dict(zip(NEO4J_VARS, (NEO4J_URL, "neo4j", move.neo4j_password)))
-    from .pins import EMBABEL_JOURNAL, EMBABEL_SQLITE
-    path = {"sqlite": env_file_value("GRAPH_EMBABEL_SQLITE_PATH") or EMBABEL_SQLITE,
-            "snapshot": env_file_value("VC_EMBABEL_JOURNAL") or EMBABEL_JOURNAL}.get(move.source, "")
-    return dict(zip(STORE_VARS, (move.source, path)))
+    return dict(zip(STORE_VARS, (move.source, move.source_path or _store_path(move.source))))
 
 
 def _import(move: Move) -> dict:
@@ -258,8 +265,10 @@ def _target_tables(move: Move, created: bool) -> _TargetTables | None:
     return _TargetTables(image, prefix, storetables.tables_under(image, move.target, prefix))
 
 
-def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, tables: _TargetTables | None) -> str:
-    """Back on the source store; returns what to say about the tables the attempt wrote into a server it kept."""
+def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, tables: _TargetTables | None,
+               unmarked: str | None = None) -> str:
+    """Back on the source store; returns what to say about the tables the attempt wrote into a server it kept.
+    [unmarked]: the run's stamp, when the stop landed as _copy_verified ran."""
     print(f"  {warn('!')} Rolling back to {move.source}.")
     left = ""
     # The old .env goes back however this ends — Docker gone, a second Ctrl-C: left naming the target, the next
@@ -268,7 +277,13 @@ def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, table
         _compose(move.mode, "stop", move.service, capture=True)
         if move.target == "sqlite":
             # what _prepare_target set aside goes back: a snapshot appliance's own journal is among it
-            _drop_copy()
+            before = set_aside_suffix(BEFORE_MIGRATE, unmarked) if unmarked else None
+            if not _drop_copy(before) and unmarked is not None:
+                # Docker gone, or its answer lost: the copy may still be in place with no mark
+                left = (f"\n  The copy had verified as the stop came, and Docker did not confirm it was set aside: unless "
+                        f"{GRAPH_DIR}/{UNVERIFIED_COPY} or graph.sqlite.{set_aside_suffix(FAILED_MIGRATE, unmarked)} is "
+                        f"there, {GRAPH_DIR}/graph.sqlite is that copy and not this appliance's graph, and what was there "
+                        f"before is *.{before}.")
         elif created:
             stores.remove_bundled(move.target)
         else:
@@ -278,6 +293,8 @@ def _roll_back(move: Move, backups: tuple[str, str | None], created: bool, table
             stores.stop_bundled(move.target)
     finally:
         _put_back(backups)
+    if move.run_engine is not None:
+        os.environ[GRAPH_TYPE_VAR] = move.run_engine
     _compose(move.mode, "up", "-d", capture=True)
     return left
 
@@ -338,8 +355,8 @@ def _mark_copy(names: list[str], suffix: str, worlds: bool = False) -> None:
     # that tells this appliance's files from the run's.
     held = "".join(f"[ ! -e {f} ] || echo {f}; " for f in SQLITE_FILES) + "".join(
         f"[ ! -e {WORLD_BASE}/{d} ] || echo {d}; " for d in (WORLD_DIRS if worlds else ()))
-    run = _in_data_volume(f"mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {{ echo {suffix}; {held}}} > {UNVERIFIED_COPY}.tmp && "
-                          f"mv {UNVERIFIED_COPY}.tmp {UNVERIFIED_COPY} && {_moves(names, suffix)} true")
+    run = _in_data_volume(f"mkdir -p {GRAPH_DIR} && cd {GRAPH_DIR} && {{ echo {suffix}; {held}}} > {UNVERIFIED_COPY_TEMP} && "
+                          f"mv {UNVERIFIED_COPY_TEMP} {UNVERIFIED_COPY} && {_moves(names, suffix)} true")
     if run is None or run.returncode != 0:
         raise SetupError("The data volume could not be prepared for the copy — is Docker running?")
 
@@ -375,7 +392,7 @@ def _recovery(marker: list[str], graph: list[str], worlds: list[str]) -> _Recove
     as printed or as a later refusal prints it, ends the same; with the marker gone it does nothing."""
     from .bundle import WORLD_BASE  # late: bundle imports this module
     from .bundleimport import WORLD_DIRS
-    run_stamp = re.compile(r"(" + re.escape(BEFORE_MIGRATE) + "|" + re.escape(BEFORE_IMPORT) + r")-(\d{8}-\d{6})")
+    run_stamp = re.compile(r"(" + re.escape(BEFORE_MIGRATE) + "|" + re.escape(BEFORE_IMPORT) + r")-(" + STAMP_PATTERN + ")")
     stamped = run_stamp.fullmatch(marker[0]) if marker else None
     # A marker that names no run (emptied, edited): every run after the unfinished one was refused, so the newest
     # stamp set aside is the one it moved; an older one is what an earlier, verified import left behind.
@@ -446,15 +463,21 @@ def _copy_verified() -> None:
         raise SetupError("The copy verified, but the data volume could not be written to record that.")
 
 
-def _drop_copy(unmarking: bool = False) -> bool:
+def _drop_copy(unmarked: str | None = None) -> bool:
     """A rollback's: the recovery a refused run would print, run now — the copy set aside, what the run set aside put
     back, the worlds too after an import, and the marker removed last. Whether all of it happened. With no marker
-    nothing was moved: _mark_copy writes it before it moves anything — unless [unmarking], a stop as _copy_verified
-    ran, which may have taken the marker off a verified copy before its run reported: then the copy is in place, what
-    the run set aside is still aside, and nothing records which is which."""
+    nothing was moved: _mark_copy writes it before it moves anything — unless [unmarked], the run's set-aside suffix
+    when the stop landed as _copy_verified ran, which may have taken the marker off a verified copy. Left so, the copy
+    reads as the graph (graphview), and an install that declares no engine is pinned EMBABEL over the store .env goes
+    back to. So the marker goes back first, naming the run alone: _mark_copy set aside everything that was in place,
+    so what is aside under that suffix is the appliance's and the rest the run's, and _recovery reads it so."""
     look = _look()
+    if look is False and unmarked is not None:
+        run = _in_data_volume(f"cd {GRAPH_DIR} && echo {unmarked} > {UNVERIFIED_COPY_TEMP} && "
+                              f"mv {UNVERIFIED_COPY_TEMP} {UNVERIFIED_COPY}")
+        look = _look() if run is not None and run.returncode == 0 else None
     if not look:
-        return look is False and not unmarking
+        return look is False
     run = _in_data_volume(_recovery(*look).script)
     return run is not None and run.returncode == 0
 
@@ -493,7 +516,19 @@ def _follow(move: Move) -> dict:
                              f"Run `{embabel_command('upgrade')}`, then migrate again.")
         if container and container_status(container) in ("exited", "dead"):
             raise SetupError(f"The app stopped during the import — see `{embabel_command('logs')}`.")
+        # Recreated for this boot, so any restart is the import's process dying: restarted over a half copy, the
+        # server refuses at every boot without writing its report again, and the report says "running" for good.
+        if container and _restarts(container):
+            raise SetupError(f"The app restarted during the import, so the copy did not finish — see "
+                             f"`{embabel_command('logs')}`.")
     raise SetupError(f"The import did not finish within {IMPORT_TIMEOUT_SECONDS // 3600} hours.")
+
+
+def _restarts(container: str) -> int:
+    """How many times Docker has restarted [container]; 0 when it cannot say."""
+    run = _docker("inspect", "-f", "{{.RestartCount}}", container, timeout=15)
+    count = run.stdout.strip() if run and run.returncode == 0 else ""
+    return int(count) if count.isdigit() else 0
 
 
 def _print_progress(container: str | None, since: str, seen: int) -> int:

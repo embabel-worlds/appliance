@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from embabel_setup import agents, bugreport, dockerlib, pins, settings  # noqa: E402
+from embabel_setup import agents, bugreport, dockerlib, graphview, pins, settings  # noqa: E402
 
 SENTINEL = "s3ntinel-n0t-a-real-passw0rd"
 TOKEN = "s3ntinel-mcp-bearer-t0ken"
@@ -43,9 +43,14 @@ def captured():
         yield out
 
 
+def docker_answering(*argv, **_kwargs):
+    """Docker running, with nothing in it: a new install is one only when Docker can say no volume is there."""
+    return subprocess.CompletedProcess(argv, 0, "", "") if argv[:1] == ("info",) else None
+
+
 @contextlib.contextmanager
 def checkout(env_text, environ=None):
-    """A scratch checkout with this .env, no pins in the environment but `environ`, no Docker."""
+    """A scratch checkout with this .env, no pins in the environment but `environ`, a Docker that holds nothing."""
     with tempfile.TemporaryDirectory() as root:
         if env_text is not None:
             with open(os.path.join(root, ".env"), "w") as f:
@@ -53,10 +58,10 @@ def checkout(env_text, environ=None):
         clean = {k: v for k, v in os.environ.items() if k not in {p.key for p in pins.PINS}}
         with patch.object(settings, "APPLIANCE_DIR", root), \
                 patch.dict(os.environ, {**clean, **(environ or {})}, clear=True), \
-                patch.object(pins, "volume_exists", return_value=False), \
-                patch.object(dockerlib, "_docker", return_value=None), \
+                patch.object(graphview, "_volume_seen", return_value=False), \
+                patch.object(dockerlib, "_docker", side_effect=docker_answering), \
                 patch.object(dockerlib, "service_container", return_value=None), \
-                patch.object(pins, "_store_the_server_has", return_value="sqlite"):
+                patch.object(graphview, "_store_the_server_has", return_value="sqlite"):
             settings.use_instance(settings.DEFAULT_INSTANCE)
             yield root
 

@@ -46,7 +46,9 @@ from .dockerlib import (_docker, compose_command, compose_env, embedding_model_p
                         stray_sandbox_containers, take_everything_down)
 from .launcher import cli_shim_paths, windows_shim_paths
 from .lifecycle import another_appliances_launcher, is_our_shim, remove_cli_shim
-from .settings import (DEFAULT_INSTANCE, compose_project, env_file_value, env_path, installed_instances,
+from .graphlock import lock_path
+from .ownfiles import kept_settings_of
+from .settings import (DEFAULT_INSTANCE, compose_project, env_file, env_file_value, env_path, installed_instances,
                        instance)
 
 # WHICH IMAGES ARE "OURS" is what compose would pull for this appliance, and nothing wider.
@@ -592,7 +594,11 @@ def uninstall(assume_yes: bool = False, keep_images: bool = False, keep_dir: boo
     # Before the settings go: unwiring checks each registration against this appliance's
     # ports, and those ports live in the settings file.
     unwire_coding_agents()
-    for path in (env_path(), os.path.join(APPLIANCE_DIR, OVERRIDE_FILE)):
+    # With them, what the CLI kept beside this instance's settings (ownfiles): the .env a graph move or a restore
+    # kept as its way back holds the same provider key, and the graph lock is this instance's alone. Matters where
+    # the folder itself stays — a git working tree, --keep-dir, another appliance installed here.
+    for path in (env_path(), os.path.join(APPLIANCE_DIR, OVERRIDE_FILE),
+                 *kept_settings_of(APPLIANCE_DIR, env_file()), lock_path()):
         if os.path.exists(path):
             try:
                 os.remove(path)

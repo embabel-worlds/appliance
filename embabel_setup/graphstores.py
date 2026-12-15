@@ -84,7 +84,7 @@ def configure(store: str, url: str | None, username: str | None) -> bool:
     """Write .env (and, for a server, secrets.env) so the engine opens [store]. Returns whether the
     server is a bundled one this run must start. The journal and SQLite paths are written whatever
     the store, because the reports and SQLite's file live beside them."""
-    from .pins import EMBABEL_JOURNAL, EMBABEL_SQLITE
+    from .graphdecide import EMBABEL_JOURNAL, EMBABEL_SQLITE
     set_env_var("VC_EMBABEL_STORE", store)
     set_env_var("VC_EMBABEL_JOURNAL", EMBABEL_JOURNAL)
     set_env_var("GRAPH_EMBABEL_SQLITE_PATH", EMBABEL_SQLITE)
@@ -108,10 +108,14 @@ def _ask_password(store: str) -> str:
 
 def start_bundled(mode: str, store: str) -> None:
     """The bundled server up and answering, before the app that needs it starts."""
-    service = bundled_service(store)
     print(f"  Starting the bundled {store} server.")
+    start_healthy(mode, bundled_service(store), f"The bundled {store} server")
+
+
+def start_healthy(mode: str, service: str, what: str) -> None:
+    """[service] up and passing its healthcheck: started is not answering, and a copy that reads it at once fails."""
     if _compose(mode, "up", "-d", service).returncode != 0:
-        raise SetupError(f"The bundled {store} server would not start — see the output above.")
+        raise SetupError(f"{what} would not start — see the output above.")
     started = time.monotonic()
     while time.monotonic() - started < HEALTH_TIMEOUT_SECONDS:
         container = service_container(service)
@@ -119,7 +123,7 @@ def start_bundled(mode: str, store: str) -> None:
         if run and run.returncode == 0 and run.stdout.strip() == "healthy":
             return
         time.sleep(5)
-    raise SetupError(f"The bundled {store} server did not become healthy in {HEALTH_TIMEOUT_SECONDS // 60} minutes.")
+    raise SetupError(f"{what} did not become healthy in {HEALTH_TIMEOUT_SECONDS // 60} minutes.")
 
 
 def ensure_running(store: str) -> None:

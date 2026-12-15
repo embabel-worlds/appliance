@@ -593,18 +593,21 @@ def mode_of(container: str | None) -> str:
     """Which mode a container belongs to, for looking up its image list."""
     service = mode_service(container) if container else None
     return "me" if service == "assistant" else "worlds"
-def service_container(service: str, stopped: bool = False) -> str | None:
+def service_container(service: str, stopped: bool = False, unanswered=None):
     """This instance's container for a compose service, or None.
 
     Found by its project and service labels rather than by name, because the
     name depends on the instance and compose picks it. `stopped` includes a
-    container that exists but is not running.
+    container that exists but is not running. [unanswered] is what a Docker that
+    did not list anything returns, for a caller to whom that is not "none there".
     """
     run = _docker("ps", *(["-a"] if stopped else []),
                   "--filter", f"label=com.docker.compose.project={compose_project()}",
                   "--filter", f"label=com.docker.compose.service={service}",
                   "--format", "{{.Names}}", timeout=15)
-    names = run.stdout.split() if run and run.returncode == 0 else []
+    if not run or run.returncode != 0:
+        return unanswered
+    names = run.stdout.split()
     return names[0] if names else None
 def find_graph_container() -> str | None:
     """The graph's own container, or None — always None on the Embabel engine, whose

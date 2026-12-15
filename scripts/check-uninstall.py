@@ -243,6 +243,25 @@ def developer_clone_is_kept():
         assert "down --volumes" in calls, calls
 
 
+@case("a kept folder loses the .env a graph move or a restore kept, and the graph lock, but not another's")
+def kept_settings_go_with_the_settings():
+    with tempfile.TemporaryDirectory() as root:
+        install = make_install(root, git=True)
+        env = machine(root, install, "ok")
+        ours = (".env.before-graph-migrate-20261215-010203", ".env.before-restore", ".graph-lock")
+        # Another instance's: not this uninstall's to take, however alike the names.
+        theirs = (".env.second.before-graph-migrate-20261215-010203", ".env.second.before-restore", ".graph-lock.second")
+        for name in ours + theirs:
+            with open(os.path.join(install, name), "w") as f:
+                f.write("OPENAI_API_KEY=x\n")
+        run = uninstall(install, env, "--yes", "--keep-images")
+        out = run.stdout + run.stderr
+        assert run.returncode == 0, out
+        left = set(os.listdir(install))
+        assert not left & set(ours), f"the kept settings or the lock were left: {sorted(left & set(ours))}"
+        assert set(theirs) <= left, f"another instance's kept settings went: {sorted(set(theirs) - left)}"
+
+
 @case("another appliance on the machine keeps the images and the model, and says so")
 def other_appliance_keeps_shared_downloads():
     with tempfile.TemporaryDirectory() as root:

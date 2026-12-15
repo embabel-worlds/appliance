@@ -29,10 +29,12 @@ from . import storetables
 from .bundle import FORMAT, SHARED_SETUP, STAGING, WORLD_BASE, BundleError, decompressor, _bundle_tool, _helper, _helper_argv
 from .core import MODE_SERVICE, SetupError
 from .dockerlib import _compose, _docker, service_container
+from .graphlock import graph_lock
 from .graphmigrate import (
-    BEFORE_IMPORT, FAILED_IMPORT, SQLITE_FILES, STORE_REPORT, STORE_VARS, Move, _copy_verified, _drop_copy, _follow,
-    _keep, _mark_copy, _put_back, _set_aside, refuse_unfinished_copy, set_aside_suffix,
+    SQLITE_FILES, STORE_REPORT, STORE_VARS, Move, _copy_verified, _drop_copy, _follow, _keep, _mark_copy, _put_back,
+    _set_aside, refuse_unfinished_copy,
 )
+from .ownfiles import BEFORE_IMPORT, FAILED_IMPORT, set_aside_suffix
 from .settings import embabel_command, GRAPH_TYPE_VAR, env_file_value, graph_engine, set_env_var
 from .versions import mode_image
 
@@ -62,7 +64,10 @@ def import_bundle(path: str, mode: str, login: str | None = None, confirm=None) 
     """Take the bundle at [path] into this appliance; returns the server's verified report, with what else was done."""
     manifest = read_manifest(path)
     check_compatible(manifest)
-    refuse_unfinished_copy()
+    # Before anybody is asked anything, and under the graph lock: a mark another command's live copy holds is no
+    # unfinished one, and the recovery printed for it would undo that command's work under it.
+    with graph_lock("`embabel import`, looking for an unfinished copy"):
+        refuse_unfinished_copy()
     if confirm and not confirm(manifest):
         raise BundleError("Nothing was changed.")
     image = mode_image(mode)
@@ -75,7 +80,13 @@ def import_bundle(path: str, mode: str, login: str | None = None, confirm=None) 
         if intact.returncode != 0:
             raise BundleError("The bundle's graph does not match its manifest — it was damaged or altered on the way. "
                               f"Nothing was changed. ({intact.stdout.decode(errors='replace').strip()[-300:]})")
-        report = _take(mode, image, staging, stamp, manifest, lambda: _set_login(image, login, password) if login else None)
+        # Under the graph lock (graphlock.py), as a move is: on a Neo4j appliance this IS one, and a move's rollback
+        # sets aside the SQLite file this writes; a backup's stop kills its copy. Taken here, past the prompts.
+        with graph_lock("`embabel import`, replacing the graph"):
+            # Again, in this hold: a run that started and was cut short since the look above left its mark.
+            refuse_unfinished_copy()
+            report = _take(mode, image, staging, stamp, manifest,
+                           lambda: _set_login(image, login, password) if login else None)
     finally:
         _helper(image, f"rm -rf {staging}")
     report["embedding"] = _embedding_note(manifest, _our_embedding_model(image))
@@ -99,6 +110,9 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
     service = MODE_SERVICE[mode]
     backups = _keep(stamp)
     was_neo4j = graph_engine() == "NEO4J"
+    # The run's GRAPH_TYPE (pins._set_run's NEO4J for an undeclared Neo4j install, or one exported) outranks the EMBABEL
+    # written into .env below: set aside for the import, and put back with the old .env, as graphmigrate does.
+    run_engine = os.environ.get(GRAPH_TYPE_VAR)
     print("  Stopping the app.")
     _compose(mode, "stop", service, capture=True)
     move = Move(mode, _target_store(), "bundle")
@@ -126,9 +140,9 @@ def _take(mode: str, image: str, staging: str, stamp: str, manifest: dict, login
             _copy_verified()
     except (SetupError, KeyboardInterrupt) as failure:
         # Ctrl-C too, as graphmigrate: left where it stopped, .env would name a store holding part of the bundle.
-        back = _roll_back(mode, service, image, backups, stamp, move.target, swapped, unmarking)
+        back = _roll_back(mode, service, image, backups, stamp, move.target, swapped, unmarking, run_engine)
         left = "" if move.target == "sqlite" else storetables.after_rollback(image, move.target, prefix, before)
-        # Not back: Docker went, or the stop landed as a verified copy was unmarked, so the bundle may be in place.
+        # Not back: Docker went before the recovery finished, so the bundle may be in place, marked or not.
         said = ("Nothing was kept: this appliance is back as it was" if back else
                 "Its settings are back, but its graph and worlds may not be: what was set aside is on the data volume "
                 f"as *.{set_aside_suffix(BEFORE_IMPORT, stamp)}, to move back")
@@ -168,6 +182,7 @@ def _prepare_store(target: str, stamp: str, was_neo4j: bool) -> None:
         _set_aside([STORE_REPORT], set_aside_suffix(BEFORE_IMPORT, stamp))
     if was_neo4j:
         set_env_var(GRAPH_TYPE_VAR, "EMBABEL", ("# Written by `embabel import`; GRAPH_TYPE=NEO4J goes back to the graph that was here.",))
+        os.environ.pop(GRAPH_TYPE_VAR, None)
     if target == "sqlite":
         stores.configure("sqlite", None, None)
     else:
@@ -205,10 +220,11 @@ def _check(report: dict, manifest: dict) -> None:
 
 
 def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target: str, swapped: bool,
-               unmarking: bool) -> bool:
+               unmarking: bool, run_engine: str | None) -> bool:
     """The appliance as it was before [stamp]'s import; whether its graph and worlds are back where they were. On a
     server's store the worlds are touched only once [swapped] says _swap_worlds began: before that, the ones in place
-    are this appliance's own, and setting them aside would strand them. [unmarking]: _copy_verified began."""
+    are this appliance's own, and setting them aside would strand them. [unmarking]: _copy_verified began.
+    [run_engine]: the run's GRAPH_TYPE _take set aside, back with the old .env."""
     print("  ! Rolling back.")
     failed, before = set_aside_suffix(FAILED_IMPORT, stamp), set_aside_suffix(BEFORE_IMPORT, stamp)
     # The old .env goes back however this ends (Docker gone, a second Ctrl-C), as graphmigrate's rollback. The graph
@@ -220,13 +236,15 @@ def _roll_back(mode: str, service: str, image: str, backups, stamp: str, target:
             # The worlds and the graph in one script, the one a refused run prints: the marker records which worlds
             # were this appliance's, so a swap cut short half way is undone as far as it went, and the mark stays
             # until all of it is back.
-            back = _drop_copy(unmarking)
+            back = _drop_copy(before if unmarking else None)
         else:
             undo = " ; ".join(f"{{ [ ! -e {d} ] || mv {d} {d}.{failed}; }} ; {{ [ ! -e {d}.{before} ] || mv {d}.{before} {d}; }}"
                               for d in WORLD_DIRS)
             back = not swapped or _helper(image, f"cd {WORLD_BASE} && {undo}").returncode == 0
     finally:
         _put_back(backups)
+    if run_engine is not None:
+        os.environ[GRAPH_TYPE_VAR] = run_engine
     _compose(mode, "up", "-d", capture=True)
     return back
 

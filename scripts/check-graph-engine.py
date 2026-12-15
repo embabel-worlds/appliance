@@ -29,7 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from embabel_setup import backup, dockerlib, pins, settings  # noqa: E402
+from embabel_setup import backup, dockerlib, graphdecide, graphview, pins, settings  # noqa: E402
 
 failures = []
 
@@ -54,9 +54,13 @@ def pinned(env_text, *, creating, volumes=(), environ=None, graph_files="", neo4
     `server` is the store the server image carries: sqlite, snapshot, or None if absent."""
     def docker(*argv, **_kwargs):
         if argv[:1] == ("run",):
-            return subprocess.CompletedProcess(argv, 0, graph_files, "")
+            # What pins' probe prints for files in /data/graph; check-graph-move.py runs the probe itself.
+            listing = "".join(f"file\t/data/graph/{name}\t0\n" for name in graph_files.split())
+            return subprocess.CompletedProcess(argv, 0, listing, "")
         if argv[:1] == ("inspect",):
             return subprocess.CompletedProcess(argv, 0, neo4j_image or "", "")
+        if argv[:1] == ("info",):  # Docker answers; check-graph-move.py has the case where it does not
+            return subprocess.CompletedProcess(argv, 0, "", "")
         return None
 
     with tempfile.TemporaryDirectory() as checkout:
@@ -64,13 +68,13 @@ def pinned(env_text, *, creating, volumes=(), environ=None, graph_files="", neo4
         if env_text is not None:
             with open(path, "w") as f:
                 f.write(env_text)
-        clean = {k: v for k, v in os.environ.items() if k not in {p.key for p in pins.PINS}}
+        clean = {k: v for k, v in os.environ.items() if k not in {p.key for p in pins.PINS} | {graphview.RUN_ENGINE_MARK}}
         with patch.object(settings, "APPLIANCE_DIR", checkout), \
                 patch.dict(os.environ, {**clean, **(environ or {})}, clear=True), \
-                patch.object(pins, "volume_exists", side_effect=lambda key: key in volumes), \
+                patch.object(graphview, "_volume_seen", side_effect=lambda key: key in volumes), \
                 patch.object(dockerlib, "_docker", side_effect=docker), \
                 patch.object(dockerlib, "service_container", return_value="c" if neo4j_image else None), \
-                patch.object(pins, "_store_the_server_has", return_value=server), \
+                patch.object(graphview, "_store_the_server_has", return_value=server), \
                 contextlib.redirect_stderr(io.StringIO()):
             settings.use_instance(settings.DEFAULT_INSTANCE)
             written = pins.pin_install(creating=creating)
@@ -80,45 +84,53 @@ def pinned(env_text, *, creating, volumes=(), environ=None, graph_files="", neo4
 
 
 EXISTING = "EMBABEL_PORT_BASE=11042\n"
+# An install following a server from before the move (embabel/worlds#5065): a Neo4j graph it holds is
+# pinned NEO4J at the first verb, as every one was. On a release that can move it, the move decides at
+# the next start instead — check-graph-move.py holds that side.
+OLD_SERVER = EXISTING + "EMBABEL_RELEASE=0.4.3\n"
 
 # ── the pin ──────────────────────────────────────────────────────────────────
 
 # An existing install — a .env from before the pin — gets what it has been running, which
 # is now READ from the volume holding its graph rather than assumed to be Neo4j.
-written, engine, after = pinned(EXISTING, creating=False, volumes=("embabel_appliance_neo4j_data",))
+written, engine, after = pinned(OLD_SERVER, creating=False, volumes=("embabel_appliance_neo4j_data",))
 check(written.get("GRAPH_TYPE") == "NEO4J" and engine == "NEO4J", f"existing install: {written}")
 for key in ("NEO4J_VERSION", "NEO4J_PASSWORD", "ASSISTANT_EMBEDDING_MODEL", "ASSISTANT_DOC_CONVERTER",
             "OLLAMA_BASE_URL", "LMSTUDIO_BASE_URL", "DOCKER_MODELS_BASE_URL", "EMBABEL_MONITORING"):
     check(key in env_of(after), f"existing install: {key} was not pinned")
 check(not any(k.startswith(("VC_EMBABEL", "GRAPH_EMBABEL")) for k in written),
       f"a Neo4j install was given the Embabel engine's settings: {written}")
-written, _engine, _after = pinned(EXISTING, creating=True, volumes=("embabel_appliance_neo4j_data",))
+written, _engine, _after = pinned(OLD_SERVER, creating=True, volumes=("embabel_appliance_neo4j_data",))
 check(written.get("GRAPH_TYPE") == "NEO4J", f"existing install, setup re-run: {written}")
 # ...whatever the shell exports: that still wins per run, and is not a decision about the data.
-written, engine, after = pinned(EXISTING, creating=True, environ={"GRAPH_TYPE": "EMBABEL"},
+written, engine, after = pinned(OLD_SERVER, creating=True, environ={"GRAPH_TYPE": "EMBABEL"},
                                 volumes=("embabel_appliance_neo4j_data",))
 check(written.get("GRAPH_TYPE") == "NEO4J", f"existing install with GRAPH_TYPE exported: {written}")
 check(engine == "EMBABEL", f"an exported GRAPH_TYPE no longer wins for its run: {engine!r}")
 check("VC_EMBABEL_STORE" not in written, "an exported GRAPH_TYPE gave a Neo4j install the Embabel rows")
 # The Neo4j that made the container, not the one the checkout would make it with.
-written, _engine, _after = pinned(EXISTING, creating=False, neo4j_image="neo4j:2026.04-community",
+written, _engine, _after = pinned(OLD_SERVER, creating=False, neo4j_image="neo4j:2026.04-community",
                                   volumes=("embabel_appliance_neo4j_data",))
 check(written.get("NEO4J_VERSION") == "2026.04-community", f"running Neo4j not pinned: {written}")
+# On a release that can move it, nothing is pinned at a verb, and the run is still a Neo4j run.
+written, engine, _after = pinned(EXISTING, creating=False, volumes=("embabel_appliance_neo4j_data",))
+check("GRAPH_TYPE" not in written and engine == "NEO4J", f"undeclared Neo4j on stable: {written}, {engine!r}")
 
 # An install whose .env is gone but whose volumes are not is still an existing install —
-# and WHICH graph it gets is read off those volumes, never defaulted to Neo4j.
-written, _engine, _after = pinned(None, creating=True, volumes=("embabel_appliance_neo4j_data",))
-check(written.get("GRAPH_TYPE") == "NEO4J", f"no .env, Neo4j volume: {written}")
+# and WHICH graph it gets is read off those volumes, never defaulted to Neo4j: still Neo4j
+# for the run, and moved or pinned at the start, as above.
+written, engine, _after = pinned(None, creating=True, volumes=("embabel_appliance_neo4j_data",))
+check("GRAPH_TYPE" not in written and engine == "NEO4J", f"no .env, Neo4j volume: {written}, {engine!r}")
 # The data volume alone says nothing: both engines have one. An Embabel graph inside it does.
 written, _engine, _after = pinned(None, creating=True, volumes=("embabel_assistant_data",),
                                   graph_files="memory.journal")
 check(written.get("GRAPH_TYPE") == "EMBABEL", f"no .env, Embabel journal: {written}")
 # Both volumes, an Embabel graph present: the graph that exists wins over Neo4j's empty volume.
-written, _engine, _after = pinned(None, creating=True, volumes=pins.INSTALL_VOLUMES,
+written, _engine, _after = pinned(None, creating=True, volumes=graphview.INSTALL_VOLUMES,
                                   graph_files="graph.sqlite")
 check(written.get("GRAPH_TYPE") == "EMBABEL", f"both volumes, Embabel graph: {written}")
 # ...but only setup writes a .env. A status or a doctor must not create one.
-written, _engine, after = pinned(None, creating=False, volumes=pins.INSTALL_VOLUMES)
+written, _engine, after = pinned(None, creating=False, volumes=graphview.INSTALL_VOLUMES)
 check(not written and after is None, f"a CLI verb created a .env: {written}")
 
 # A new instance: no .env, no volumes.
@@ -193,11 +205,14 @@ for name in COMPOSE:
     with open(os.path.join(ROOT, name)) as f:
         for key, value in re.findall(r"\$\{([A-Z0-9_]+):-([^}]*)\}", f.read()):
             fallbacks.setdefault(key, set()).add((name, value))
-constant = {"VC_EMBABEL_STORE": "snapshot", "NEO4J_VERSION": pins.LEGACY_NEO4J_VERSION}
+constant = {"VC_EMBABEL_STORE": "snapshot", "NEO4J_VERSION": graphdecide.LEGACY_NEO4J_VERSION,
+            "VC_EMBABEL_JOURNAL": graphdecide.EMBABEL_JOURNAL, "GRAPH_EMBABEL_SQLITE_PATH": graphdecide.EMBABEL_SQLITE}
 for pin in pins.PINS:
     seen = fallbacks.get(pin.key, set())
-    if pin.key == "EMBABEL_MONITORING":
-        check(not seen, "EMBABEL_MONITORING appeared in a compose file; the CLI owns it")
+    if pin.key in ("EMBABEL_MONITORING", "GRAPH_TYPE"):
+        # The CLI owns monitoring; GRAPH_TYPE is named alone so the server's own record can take effect
+        # (check-graph-move.py) — a fallback for either would be a decision made in the wrong place.
+        check(not seen, f"{pin.key} has a compose fallback: {sorted(seen)}")
         continue
     check(bool(seen), f"{pin.key} is pinned but no compose file falls back on it")
     want = constant.get(pin.key) or pin.legacy()
@@ -264,7 +279,7 @@ def backed_up(engine, volumes):
         with patch.object(settings, "APPLIANCE_DIR", checkout), patch.object(backup, "APPLIANCE_DIR", checkout), \
                 patch.dict(os.environ, clean, clear=True), \
                 patch.object(backup, "volume_exists", side_effect=lambda key: key in volumes), \
-                patch.object(pins, "volume_exists", side_effect=lambda key: key in volumes), \
+                patch.object(graphview, "_volume_seen", side_effect=lambda key: key in volumes), \
                 patch.object(backup, "_stream_volume", side_effect=stream), \
                 patch.object(backup, "_docker", return_value=subprocess.CompletedProcess([], 0, "", "")), \
                 patch.object(backup, "_compose", return_value=subprocess.CompletedProcess([], 0, "", "")), \

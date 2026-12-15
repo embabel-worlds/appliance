@@ -509,12 +509,15 @@ def cmd_graph(args) -> int:
     if args.graph_command != "migrate":
         print("  embabel graph migrate --to embabel|postgres|oracle   move this appliance's graph to another store")
         return 0
+    from .graphlock import graph_lock
     try:
-        move = plan(resolved_mode(args.mode), args.to, args.url, args.username)
-        if not _confirm_migration(args.yes, move):
-            print("  Nothing was changed.")
-            return 1
-        report = migrate(move)
+        # Planned under the lock: what another run moved meanwhile is what this one reads.
+        with graph_lock("`graph migrate`, moving the graph"):
+            move = plan(resolved_mode(args.mode), args.to, args.url, args.username)
+            if not _confirm_migration(args.yes, move):
+                print("  Nothing was changed.")
+                return 1
+            report = migrate(move)
     except s.SetupError as e:
         print(f"  {s.warn('!')} {e}")
         return 1
