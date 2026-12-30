@@ -89,6 +89,8 @@ Non-negotiable before handing anything over:
   (`POST /api/v1/views/{name}/invoke`), with defaults AND with each declared parameter varied,
   and read the whole envelope — status, outcome, warnings, rows. A view that has never returned
   rows in front of you does not exist yet.
+- **Values are bound, never pasted.** Pass a view's values as its arguments, and a query's as `$name`
+  with `params`. Search the app for `${` and `+` inside query text: any hit that carries a value is a defect.
 - **The generator is a user too.** Ask `kg_ask` the five questions a person would actually type
   — "how many X", "which X has the most Y", the superlatives and counts — and read the CYPHER
   it generated, not just the row count. Zero rows with an unpinned door in the generated query

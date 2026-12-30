@@ -31,6 +31,10 @@ Invoke every view by name through the runtime path (`POST /api/v1/views/{name}/i
 defaults and with each declared parameter varied. Read the WHOLE envelope — status, outcome,
 warnings, rows — and reconcile every figure against L0.
 
+Try each text parameter with a value holding a quote (`O'Brien`) and a backslash. It must come back as an
+ordinary value, matched or not. Then search the realm and its apps for query text built around a value
+(`${…}`, `+`, `.replace`): values are bind variables, always, so any hit is a defect.
+
 ## L3 — The natural-language battery
 
 The generator is a user, and the first user. Ask `kg_ask` the questions a person would type:

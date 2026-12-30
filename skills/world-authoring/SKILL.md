@@ -67,6 +67,11 @@ Rules that hold in both lanes:
 - **The selector binds a view only if it can express every constraint the question states.**
   A question that filters ("which deals are at risk") needs the view to carry that filter as
   a parameter, or the selector will rightly decline it.
+- **Values are bind variables, always.** Write `$customer` in the query and declare it in `params`.
+  Never build query text around a value: no string concatenation, no `${customer}` in a template
+  literal, no `.replace("$x", value)`, no view saved or generated per value. A value pasted into the
+  text can change what the query means, and every new value makes a new query to parse and plan. In a
+  handler pass values in `params`: `gateway.kg.query({cypher, params})`, `gateway.view.run({name, params})`.
 - **Ids travel beside display columns** (`customerId` beside `customer`). Dedupe and
   record-linking key on ids; names duplicate, and figures merged by name inflate.
 - **Aggregation and dedupe live in the view, tested once** — not in every consumer.

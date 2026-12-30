@@ -82,10 +82,23 @@ lands where it is validated, versioned, parameterised and cacheable, and the app
 typed client. An app full of embedded query strings is the client-side copy of platform logic
 that this surface exists to remove.
 
+**Values are bind variables, always.** Pass a view's values in `args`. In a query you send yourself, write
+`$name` in the text, its type in `params` and its value in `args`. Never paste a value in:
+
+```js
+// wrong: the value becomes query text, and every customer is a new query to parse and plan
+{ cypher: `MATCH (v:CustomerBalances) WHERE v.customerId = '${id}' RETURN v.balance AS balance` }
+// right
+{ cypher: "MATCH (v:CustomerBalances) WHERE v.customerId = $id RETURN v.balance AS balance",
+  params: { id: { type: "string" } }, args: { id } }
+```
+
+In a handler, `gateway.kg.query({cypher, params: { id }})` takes the values themselves in `params`.
+
 ## 3. Ad-hoc queries, when a view genuinely doesn't fit
 
 - `POST /api/v1/admin/kg/execute` — run Cypher through the same scoped engine (per-user scope is
-  injected; never add a userId filter, never interpolate values — bind params).
+  injected; never add a userId filter).
 - `POST /api/v1/admin/kg/ask` — plain English in, rows out; the server writes the query. Costs a
   model hop; fine for exploratory UI, wrong for a hot path.
 - `GET /api/v1/admin/kg/schema` — the live schema, for building query UIs or validating input.
